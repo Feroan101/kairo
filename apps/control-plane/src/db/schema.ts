@@ -14,6 +14,15 @@ import type { AgentConfiguration } from "./agent-configuration.ts";
 
 export const organizationRole = pgEnum("organization_role", ["owner", "admin", "member"]);
 export const agentStatus = pgEnum("agent_status", ["active", "paused", "archived"]);
+export const executionStatus = pgEnum("execution_status", [
+  "queued",
+  "starting",
+  "running",
+  "recovering",
+  "completed",
+  "failed",
+  "cancelled",
+]);
 
 export const users = pgTable(
   "users",
@@ -139,6 +148,59 @@ export const agents = pgTable(
     check(
       "agents_configuration_no_secrets",
       sql`not (${table.configuration} ?| array['apiKey', 'api_key', 'credentials', 'credential', 'secret', 'password', 'accessToken', 'access_token', 'refreshToken', 'refresh_token'])`,
+    ),
+  ],
+);
+
+export const executions = pgTable(
+  "executions",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    agentId: uuid("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "restrict" }),
+    requestedByUserId: uuid("requested_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    status: executionStatus("status").notNull().default("queued"),
+    task: text("task").notNull(),
+    correlationId: uuid("correlation_id"),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    cancellationRequestedAt: timestamp("cancellation_requested_at", { withTimezone: true }),
+    cancellationReason: text("cancellation_reason"),
+    failureCode: text("failure_code"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    index("executions_organization_created_idx").on(table.organizationId, table.createdAt),
+    index("executions_agent_idx").on(table.agentId),
+    index("executions_status_idx").on(table.status),
+    index("executions_requester_idx").on(table.requestedByUserId),
+    index("executions_correlation_idx").on(table.correlationId),
+    check("executions_task_not_empty", sql`length(btrim(${table.task})) > 0`),
+    check(
+      "executions_failure_code_format",
+      sql`${table.failureCode} is null or ${table.failureCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      "executions_cancellation_reason_not_empty",
+      sql`${table.cancellationReason} is null or length(btrim(${table.cancellationReason})) > 0`,
+    ),
+    check(
+      "executions_started_after_created",
+      sql`${table.startedAt} is null or ${table.startedAt} >= ${table.createdAt}`,
+    ),
+    check(
+      "executions_finished_after_created",
+      sql`${table.finishedAt} is null or ${table.finishedAt} >= ${table.createdAt}`,
     ),
   ],
 );

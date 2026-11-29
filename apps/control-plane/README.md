@@ -34,19 +34,31 @@ Agent management routes:
 | `PATCH` | `/v1/organizations/:organizationId/agents/:agentId/status` | agent creator or organization admin |
 | `DELETE` | `/v1/organizations/:organizationId/agents/:agentId` | agent creator or organization admin |
 
-Authenticated routes use `Authorization: Bearer <token>`. Passwords are hashed with scrypt, session tokens are stored only as SHA-256 hashes, and authorization failures are denied by default. The last owner of an organization cannot be demoted or removed. `GET /health` and `GET /openapi.json` are public.
+Execution management routes:
+
+| Method | Path | Access |
+| --- | --- | --- |
+| `POST` | `/v1/organizations/:organizationId/executions` | organization member |
+| `GET` | `/v1/organizations/:organizationId/executions` | organization member |
+| `GET` | `/v1/organizations/:organizationId/executions/:executionId` | organization member |
+| `POST` | `/v1/organizations/:organizationId/executions/:executionId/cancel` | execution requester or organization admin |
+
+Authenticated routes use `Authorization: Bearer <token>`.
+ Passwords are hashed with scrypt, session tokens are stored only as SHA-256 hashes, and authorization failures are denied by default. The last owner of an organization cannot be demoted or removed. `GET /health` and `GET /openapi.json` are public.
 
 ## Database foundation
 
 The database layer lives in `src/db`:
 
-- `schema.ts` — Drizzle tables, enums, indexes, and constraints for users, credentials, sessions, audit events, organizations, memberships, and agents.
+- `schema.ts` — Drizzle tables, enums, indexes, and constraints for users, credentials, sessions, audit events, organizations, memberships, agents, and executions.
 - `config.ts` — database environment variable validation using TypeBox.
 - `client.ts` — reusable, closable Drizzle/postgres.js connection factory and connection check.
 
-The HTTP layer lives in `src/app.ts`, `src/server.ts`, `src/errors.ts`, `src/identity/`, and `src/agents/`. Fastify plugins, TypeBox schemas, and generated OpenAPI keep request validation, error responses, and organization boundaries in one module.
+The HTTP layer lives in `src/app.ts`, `src/server.ts`, `src/errors.ts`, `src/identity/`, `src/agents/`, and `src/executions/`. Fastify plugins, TypeBox schemas, and generated OpenAPI keep request validation, error responses, and organization boundaries in one module.
 
 Agent configurations store provider and model identifiers, harness version, model settings, tool permissions, granted permissions, execution policies, and memory scope. Credentials are never part of agent configuration; secret-shaped keys are rejected by API validation and the PostgreSQL configuration constraint. `DELETE` archives an agent instead of removing its durable identity.
+
+Executions reference an agent and store only the task, requester, correlation identifier, lifecycle timestamps, failure code, and cancellation metadata. Status transitions are validated in `src/executions/lifecycle.ts` and recorded as audit events; cancellation requests are recorded by the control plane and do not terminate runtime work until worker integration exists. The `recovering` state is represented for the documented recovery lifecycle but is not driven by this milestone.
 
 `DATABASE_SCHEMA` is optional. When set, the connection uses it as the first entry in PostgreSQL's `search_path`.
 

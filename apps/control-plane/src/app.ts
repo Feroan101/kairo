@@ -5,6 +5,7 @@ import { agentRoutes } from "./agents/routes.ts";
 import { loadServerConfig, type ServerConfig } from "./config.ts";
 import { checkDatabaseConnection, type Database } from "./db/client.ts";
 import { registerErrorHandling } from "./errors.ts";
+import { executionRoutes } from "./executions/routes.ts";
 import { authRoutes } from "./identity/auth-routes.ts";
 import { createAuthenticationHook } from "./identity/authorization.ts";
 import { organizationRoutes } from "./identity/organization-routes.ts";
@@ -75,6 +76,7 @@ export async function createApp(
   await app.register(authRoutes, { database, serverConfig });
   await app.register(organizationRoutes, { database });
   await app.register(agentRoutes, { database });
+  await app.register(executionRoutes, { database });
 
   return app;
 }

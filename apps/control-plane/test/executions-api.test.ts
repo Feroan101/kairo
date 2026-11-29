@@ -1,0 +1,310 @@
+import { randomUUID } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createApp } from "../src/app.ts";
+import { transitionExecution } from "../src/executions/service.ts";
+import { validAgentConfiguration } from "./helpers/agent-configuration.ts";
+import { createTestDatabase, type TestDatabase } from "./helpers/database.ts";
+
+interface UserResponse {
+  id: string;
+  email: string;
+}
+
+interface LoginResponse {
+  token: string;
+}
+
+interface OrganizationResponse {
+  id: string;
+}
+
+interface AgentResponse {
+  id: string;
+}
+
+interface ExecutionResponse {
+  id: string;
+  organizationId: string;
+  agentId: string;
+  requestedByUserId: string | null;
+  status: "queued" | "starting" | "running" | "recovering" | "completed" | "failed" | "cancelled";
+  task: string;
+  correlationId: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  cancellationRequestedAt: string | null;
+  cancellationReason: string | null;
+  failureCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+let testDatabase: TestDatabase | undefined;
+let app: FastifyInstance | undefined;
+
+beforeAll(async () => {
+  testDatabase = await createTestDatabase();
+  app = await createApp(testDatabase.database, {
+    logger: false,
+    serverConfig: {
+      host: "127.0.0.1",
+      port: 3000,
+      sessionTtlSeconds: 3600,
+      logLevel: "silent",
+    },
+  });
+  await app.ready();
+});
+
+afterAll(async () => {
+  await app?.close();
+  await testDatabase?.dispose();
+});
+
+function server(): FastifyInstance {
+  if (!app) throw new Error("Control-plane application has not been created");
+  return app;
+}
+
+function database(): TestDatabase {
+  if (!testDatabase) throw new Error("Test database has not been created");
+  return testDatabase;
+}
+
+function auth(token: string) {
+  return { authorization: `Bearer ${token}` };
+}
+
+function executionsUrl(organizationId: string, executionId?: string): string {
+  const base = `/v1/organizations/${organizationId}/executions`;
+  return executionId ? `${base}/${executionId}` : base;
+}
+
+async function setupUser(prefix: string): Promise<{ user: UserResponse; token: string }> {
+  const email = `${prefix}-${randomUUID().slice(0, 8)}@example.com`;
+  const registered = await server().inject({
+    method: "POST",
+    url: "/v1/auth/register",
+    payload: { email, password: "correct horse battery staple" },
+  });
+  expect(registered.statusCode).toBe(201);
+  const loggedIn = await server().inject({
+    method: "POST",
+    url: "/v1/auth/login",
+    payload: { email, password: "correct horse battery staple" },
+  });
+  expect(loggedIn.statusCode).toBe(200);
+  return {
+    user: registered.json() as UserResponse,
+    token: (loggedIn.json() as LoginResponse).token,
+  };
+}
+
+async function createOrganization(token: string): Promise<OrganizationResponse> {
+  const response = await server().inject({
+    method: "POST",
+    url: "/v1/organizations",
+    headers: auth(token),
+    payload: { name: "Execution API Org" },
+  });
+  expect(response.statusCode).toBe(201);
+  return response.json() as OrganizationResponse;
+}
+
+async function addMember(
+  token: string,
+  organizationId: string,
+  email: string,
+  role: "admin" | "member",
+): Promise<void> {
+  const response = await server().inject({
+    method: "POST",
+    url: `/v1/organizations/${organizationId}/members`,
+    headers: auth(token),
+    payload: { email, role },
+  });
+  expect(response.statusCode).toBe(201);
+}
+
+async function createAgent(token: string, organizationId: string): Promise<AgentResponse> {
+  const response = await server().inject({
+    method: "POST",
+    url: `/v1/organizations/${organizationId}/agents`,
+    headers: auth(token),
+    payload: { name: "Execution API Agent", configuration: validAgentConfiguration() },
+  });
+  expect(response.statusCode).toBe(201);
+  return response.json() as AgentResponse;
+}
+
+async function createExecution(
+  token: string,
+  organizationId: string,
+  agentId: string,
+  overrides: Record<string, unknown> = {},
+): Promise<ExecutionResponse> {
+  const response = await server().inject({
+    method: "POST",
+    url: executionsUrl(organizationId),
+    headers: auth(token),
+    payload: { agentId, task: "Inspect repository", ...overrides },
+  });
+  expect(response.statusCode).toBe(201);
+  return response.json() as ExecutionResponse;
+}
+
+describe("execution API", () => {
+  it("creates, lists, and reads executions without exposing agent configuration", async () => {
+    const { token } = await setupUser("execution-api-owner");
+    const organization = await createOrganization(token);
+    const agent = await createAgent(token, organization.id);
+    const correlationId = randomUUID();
+
+    const execution = await createExecution(token, organization.id, agent.id, {
+      task: "  Validate changes  ",
+      correlationId,
+    });
+    expect(execution).toMatchObject({
+      organizationId: organization.id,
+      agentId: agent.id,
+      status: "queued",
+      task: "Validate changes",
+      correlationId,
+      startedAt: null,
+      finishedAt: null,
+      cancellationRequestedAt: null,
+      failureCode: null,
+    });
+    expect(execution.requestedByUserId).toBeTypeOf("string");
+    expect(execution).not.toHaveProperty("configuration");
+
+    const list = await server().inject({
+      method: "GET",
+      url: executionsUrl(organization.id),
+      headers: auth(token),
+    });
+    expect(list.statusCode).toBe(200);
+    expect((list.json() as { executions: ExecutionResponse[] }).executions).toEqual([execution]);
+
+    const read = await server().inject({
+      method: "GET",
+      url: executionsUrl(organization.id, execution.id),
+      headers: auth(token),
+    });
+    expect(read.statusCode).toBe(200);
+    expect(read.json()).toEqual(execution);
+  });
+
+  it("validates requests and enforces organization membership", async () => {
+    const owner = await setupUser("execution-api-validation-owner");
+    const member = await setupUser("execution-api-validation-member");
+    const outsider = await setupUser("execution-api-validation-outsider");
+    const organization = await createOrganization(owner.token);
+    await addMember(owner.token, organization.id, member.user.email, "member");
+    const agent = await createAgent(owner.token, organization.id);
+
+    const emptyTask = await server().inject({
+      method: "POST",
+      url: executionsUrl(organization.id),
+      headers: auth(member.token),
+      payload: { agentId: agent.id, task: "" },
+    });
+    expect(emptyTask.statusCode).toBe(400);
+
+    const secretField = await server().inject({
+      method: "POST",
+      url: executionsUrl(organization.id),
+      headers: auth(member.token),
+      payload: { agentId: agent.id, task: "Valid task", apiKey: "secret" },
+    });
+    expect(secretField.statusCode).toBe(400);
+
+    const unknownAgent = await server().inject({
+      method: "POST",
+      url: executionsUrl(organization.id),
+      headers: auth(member.token),
+      payload: { agentId: randomUUID(), task: "Valid task" },
+    });
+    expect(unknownAgent.statusCode).toBe(404);
+
+    const outsiderCreate = await server().inject({
+      method: "POST",
+      url: executionsUrl(organization.id),
+      headers: auth(outsider.token),
+      payload: { agentId: agent.id, task: "Valid task" },
+    });
+    expect(outsiderCreate.statusCode).toBe(404);
+
+    const unauthenticated = await server().inject({
+      method: "GET",
+      url: executionsUrl(organization.id),
+    });
+    expect(unauthenticated.statusCode).toBe(401);
+  });
+
+  it("cancels executions with requester and administrator boundaries", async () => {
+    const owner = await setupUser("execution-api-cancel-owner");
+    const requester = await setupUser("execution-api-cancel-requester");
+    const other = await setupUser("execution-api-cancel-other");
+    const admin = await setupUser("execution-api-cancel-admin");
+    const organization = await createOrganization(owner.token);
+    await addMember(owner.token, organization.id, requester.user.email, "member");
+    await addMember(owner.token, organization.id, other.user.email, "member");
+    await addMember(owner.token, organization.id, admin.user.email, "admin");
+    const agent = await createAgent(owner.token, organization.id);
+
+    const queued = await createExecution(requester.token, organization.id, agent.id);
+    const denied = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, queued.id)}/cancel`,
+      headers: auth(other.token),
+      payload: {},
+    });
+    expect(denied.statusCode).toBe(403);
+
+    const cancelled = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, queued.id)}/cancel`,
+      headers: auth(requester.token),
+      payload: { reason: "Not needed" },
+    });
+    expect(cancelled.statusCode).toBe(200);
+    expect(cancelled.json()).toMatchObject({
+      status: "cancelled",
+      cancellationReason: "Not needed",
+    });
+    expect((cancelled.json() as ExecutionResponse).cancellationRequestedAt).toBeTypeOf("string");
+
+    const running = await createExecution(requester.token, organization.id, agent.id);
+    await transitionExecution(database().database, {
+      organizationId: organization.id,
+      executionId: running.id,
+      actorUserId: requester.user.id,
+      to: "running",
+    });
+    const adminRequest = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, running.id)}/cancel`,
+      headers: auth(admin.token),
+      payload: {},
+    });
+    expect(adminRequest.statusCode).toBe(200);
+    expect(adminRequest.json()).toMatchObject({ status: "running" });
+    expect((adminRequest.json() as ExecutionResponse).cancellationRequestedAt).toBeTypeOf("string");
+
+    await transitionExecution(database().database, {
+      organizationId: organization.id,
+      executionId: running.id,
+      actorUserId: admin.user.id,
+      to: "completed",
+    });
+    const terminal = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, running.id)}/cancel`,
+      headers: auth(admin.token),
+      payload: {},
+    });
+    expect(terminal.statusCode).toBe(409);
+  });
+});

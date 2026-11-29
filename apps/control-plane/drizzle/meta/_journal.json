@@ -15,6 +15,13 @@
       "when": 1795702823339,
       "tag": "0001_stale_roxanne_simpson",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795706478216,
+      "tag": "0002_ancient_micromax",
+      "breakpoints": true
     }
   ]
 }
