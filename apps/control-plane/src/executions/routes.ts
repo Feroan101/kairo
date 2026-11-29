@@ -1,0 +1,151 @@
+import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
+import type { Database } from "../db/client.ts";
+import { notFound } from "../errors.ts";
+import { createOrganizationRoleHook, getAuthenticationContext } from "../identity/authorization.ts";
+import { OrganizationIdParamsSchema } from "../identity/schemas.ts";
+import {
+  CancelExecutionBodySchema,
+  CreateExecutionBodySchema,
+  ExecutionErrorResponseSchema as ErrorResponseSchema,
+  ExecutionListResponseSchema,
+  ExecutionParamsSchema,
+  ExecutionSchema,
+} from "./schemas.ts";
+import {
+  createExecution,
+  type ExecutionSummary,
+  getExecution,
+  listExecutions,
+  requestExecutionCancellation,
+} from "./service.ts";
+
+export interface ExecutionRouteOptions {
+  database: Database;
+}
+
+function executionResponse(execution: ExecutionSummary) {
+  return {
+    ...execution,
+    startedAt: execution.startedAt?.toISOString() ?? null,
+    finishedAt: execution.finishedAt?.toISOString() ?? null,
+    cancellationRequestedAt: execution.cancellationRequestedAt?.toISOString() ?? null,
+    createdAt: execution.createdAt.toISOString(),
+    updatedAt: execution.updatedAt.toISOString(),
+  };
+}
+
+export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> = async (
+  app,
+  options,
+) => {
+  const { database } = options;
+
+  app.post(
+    "/v1/organizations/:organizationId/executions",
+    {
+      preHandler: createOrganizationRoleHook(database, "member"),
+      schema: {
+        params: OrganizationIdParamsSchema,
+        body: CreateExecutionBodySchema,
+        response: {
+          201: ExecutionSchema,
+          400: ErrorResponseSchema,
+          401: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+          409: ErrorResponseSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const context = getAuthenticationContext(request);
+      const execution = await createExecution(database, {
+        organizationId: request.params.organizationId,
+        requestedByUserId: context.userId,
+        agentId: request.body.agentId,
+        task: request.body.task,
+        correlationId: request.body.correlationId,
+      });
+      return reply.code(201).send(executionResponse(execution));
+    },
+  );
+
+  app.get(
+    "/v1/organizations/:organizationId/executions",
+    {
+      preHandler: createOrganizationRoleHook(database, "member"),
+      schema: {
+        params: OrganizationIdParamsSchema,
+        response: {
+          200: ExecutionListResponseSchema,
+          401: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      const executions = await listExecutions(database, request.params.organizationId);
+      return { executions: executions.map(executionResponse) };
+    },
+  );
+
+  app.get(
+    "/v1/organizations/:organizationId/executions/:executionId",
+    {
+      preHandler: createOrganizationRoleHook(database, "member"),
+      schema: {
+        params: ExecutionParamsSchema,
+        response: {
+          200: ExecutionSchema,
+          401: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      const execution = await getExecution(
+        database,
+        request.params.organizationId,
+        request.params.executionId,
+      );
+      if (!execution) {
+        throw notFound("Execution not found");
+      }
+      return executionResponse(execution);
+    },
+  );
+
+  app.post(
+    "/v1/organizations/:organizationId/executions/:executionId/cancel",
+    {
+      preHandler: createOrganizationRoleHook(database, "member"),
+      schema: {
+        params: ExecutionParamsSchema,
+        body: CancelExecutionBodySchema,
+        response: {
+          200: ExecutionSchema,
+          400: ErrorResponseSchema,
+          401: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+          409: ErrorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      const context = getAuthenticationContext(request);
+      const execution = await requestExecutionCancellation(database, {
+        organizationId: request.params.organizationId,
+        executionId: request.params.executionId,
+        actorUserId: context.userId,
+        reason: request.body.reason,
+      });
+      if (!execution) {
+        throw notFound("Execution not found");
+      }
+      return executionResponse(execution);
+    },
+  );
+};
