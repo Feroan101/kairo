@@ -4,6 +4,7 @@ import type { Database } from "../db/client.ts";
 import { type agentStatus, agents } from "../db/schema.ts";
 import { HttpError } from "../errors.ts";
 import { recordAuditEvent } from "../identity/service.ts";
+import { assertAgentModelSelection } from "../providers/service.ts";
 import { assertAgentManagementAccess } from "./authorization.ts";
 import { validateAgentConfiguration } from "./configuration.ts";
 
@@ -58,6 +59,7 @@ export async function createAgent(
   }
 
   const configuration = validateAgentConfiguration(input.configuration);
+  await assertAgentModelSelection(database, input.organizationId, configuration);
   const [agent] = await database.db
     .insert(agents)
     .values({
@@ -149,7 +151,9 @@ export async function updateAgent(
     values.description = input.description?.trim() || null;
   }
   if (input.configuration !== undefined) {
-    values.configuration = validateAgentConfiguration(input.configuration);
+    const configuration = validateAgentConfiguration(input.configuration);
+    await assertAgentModelSelection(database, input.organizationId, configuration);
+    values.configuration = configuration;
   }
 
   const [row] = await database.db

@@ -5,8 +5,9 @@ import {
   type ExecutionPolicy,
 } from "../db/agent-configuration.ts";
 import { HttpError } from "../errors.ts";
+import { PROVIDER_TYPES } from "../providers/settings.ts";
 
-const SUPPORTED_PROVIDERS = new Set(["anthropic", "gemini", "ollama", "openai"]);
+const SUPPORTED_PROVIDERS = new Set<string>(PROVIDER_TYPES);
 
 export const DEFAULT_EXECUTION_POLICY: ExecutionPolicy = {
   maxIterations: 8,

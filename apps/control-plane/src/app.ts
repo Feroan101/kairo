@@ -9,10 +9,13 @@ import { executionRoutes } from "./executions/routes.ts";
 import { authRoutes } from "./identity/auth-routes.ts";
 import { createAuthenticationHook } from "./identity/authorization.ts";
 import { organizationRoutes } from "./identity/organization-routes.ts";
+import type { ProviderFetch } from "./providers/adapters.ts";
+import { providerRoutes } from "./providers/routes.ts";
 
 export interface AppOptions {
   serverConfig?: ServerConfig;
   logger?: boolean;
+  providerFetch?: ProviderFetch;
 }
 
 export async function createApp(
@@ -28,7 +31,12 @@ export async function createApp(
         ? false
         : {
             level: serverConfig.logLevel,
-            redact: ["req.headers.authorization", "req.body.password", "res.headers.set-cookie"],
+            redact: [
+              "req.headers.authorization",
+              "req.body.password",
+              "req.body.credential",
+              "res.headers.set-cookie",
+            ],
           },
   });
 
@@ -77,6 +85,12 @@ export async function createApp(
   await app.register(organizationRoutes, { database });
   await app.register(agentRoutes, { database });
   await app.register(executionRoutes, { database });
+  await app.register(providerRoutes, {
+    database,
+    encryptionKey: serverConfig.providerEncryptionKey,
+    providerBaseUrlAllowlist: serverConfig.providerBaseUrlAllowlist,
+    fetchImpl: options.providerFetch,
+  });
 
   return app;
 }
