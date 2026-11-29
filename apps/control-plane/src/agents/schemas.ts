@@ -9,11 +9,9 @@ import {
   PERMISSION_NAME_PATTERN,
   PROVIDER_PATTERN,
   ToolPermissionSchema,
+  UUID_PATTERN,
 } from "../db/agent-configuration.ts";
 import { ErrorResponseSchema } from "../identity/schemas.ts";
-
-const UUID_PATTERN =
-  "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
 
 const UuidSchema = Type.String({ pattern: UUID_PATTERN });
 
@@ -32,6 +30,7 @@ export const AgentConfigurationInputSchema = Type.Object(
       maxLength: 64,
       pattern: HARNESS_VERSION_PATTERN,
     }),
+    providerConnectionId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
     systemInstructions: Type.Optional(Type.String({ maxLength: 8000 })),
     modelSettings: Type.Optional(ModelSettingsSchema),
     tools: Type.Optional(Type.Array(ToolPermissionSchema, { maxItems: 64 })),

@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   check,
   index,
   jsonb,
@@ -10,6 +11,12 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import {
+  DEFAULT_MODEL_CAPABILITIES,
+  type ModelCapabilities,
+  PROVIDER_TYPES,
+  type ProviderConnectionSettings,
+} from "../providers/settings.ts";
 import type { AgentConfiguration } from "./agent-configuration.ts";
 
 export const organizationRole = pgEnum("organization_role", ["owner", "admin", "member"]);
@@ -22,6 +29,16 @@ export const executionStatus = pgEnum("execution_status", [
   "completed",
   "failed",
   "cancelled",
+]);
+export const providerConnectionType = pgEnum("provider_connection_type", [...PROVIDER_TYPES]);
+export const providerConnectionStatus = pgEnum("provider_connection_status", [
+  "active",
+  "disabled",
+]);
+export const providerValidationStatus = pgEnum("provider_validation_status", [
+  "unknown",
+  "valid",
+  "invalid",
 ]);
 
 export const users = pgTable(
@@ -201,6 +218,106 @@ export const executions = pgTable(
     check(
       "executions_finished_after_created",
       sql`${table.finishedAt} is null or ${table.finishedAt} >= ${table.createdAt}`,
+    ),
+  ],
+);
+
+export const providerConnections = pgTable(
+  "provider_connections",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    type: providerConnectionType("type").notNull(),
+    name: text("name").notNull(),
+    status: providerConnectionStatus("status").notNull().default("active"),
+    baseUrl: text("base_url"),
+    credentialCiphertext: text("credential_ciphertext"),
+    settings: jsonb("settings").$type<ProviderConnectionSettings>().notNull().default({}),
+    validationStatus: providerValidationStatus("validation_status").notNull().default("unknown"),
+    validationCode: text("validation_code"),
+    lastValidatedAt: timestamp("last_validated_at", { withTimezone: true }),
+    credentialUpdatedAt: timestamp("credential_updated_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    updatedByUserId: uuid("updated_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("provider_connections_organization_name_unique").on(
+      table.organizationId,
+      table.name,
+    ),
+    index("provider_connections_organization_type_idx").on(table.organizationId, table.type),
+    check("provider_connections_name_not_empty", sql`length(btrim(${table.name})) > 0`),
+    check(
+      "provider_connections_base_url_format",
+      sql`${table.baseUrl} is null or ${table.baseUrl} ~ '^https?://'`,
+    ),
+    check(
+      "provider_connections_credential_matches_type",
+      sql`(${table.type} = 'ollama' and ${table.credentialCiphertext} is null) or (${table.type} <> 'ollama' and ${table.credentialCiphertext} is not null)`,
+    ),
+    check(
+      "provider_connections_settings_no_secrets",
+      sql`not (${table.settings} ?| array['apiKey', 'api_key', 'credentials', 'credential', 'secret', 'password', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'authorization', 'token'])`,
+    ),
+    check(
+      "provider_connections_validation_code_format",
+      sql`${table.validationCode} is null or ${table.validationCode} ~ '^[A-Z][A-Z0-9_]{1,63}$'`,
+    ),
+  ],
+);
+
+export const providerModels = pgTable(
+  "provider_models",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    providerConnectionId: uuid("provider_connection_id")
+      .notNull()
+      .references(() => providerConnections.id, { onDelete: "cascade" }),
+    providerType: providerConnectionType("provider_type").notNull(),
+    modelId: text("model_id").notNull(),
+    displayName: text("display_name").notNull(),
+    capabilities: jsonb("capabilities")
+      .$type<ModelCapabilities>()
+      .notNull()
+      .default(DEFAULT_MODEL_CAPABILITIES),
+    available: boolean("available").notNull().default(true),
+    discoveredAt: timestamp("discovered_at", { withTimezone: true }).notNull().defaultNow(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("provider_models_connection_model_unique").on(
+      table.providerConnectionId,
+      table.modelId,
+    ),
+    index("provider_models_organization_type_idx").on(table.organizationId, table.providerType),
+    index("provider_models_connection_available_idx").on(
+      table.providerConnectionId,
+      table.available,
+    ),
+    check("provider_models_model_id_not_empty", sql`length(btrim(${table.modelId})) > 0`),
+    check("provider_models_display_name_not_empty", sql`length(btrim(${table.displayName})) > 0`),
+    check(
+      "provider_models_model_id_format",
+      sql`${table.modelId} ~ '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$'`,
     ),
   ],
 );

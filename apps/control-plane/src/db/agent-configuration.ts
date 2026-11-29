@@ -5,6 +5,8 @@ export const MODEL_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$";
 export const HARNESS_VERSION_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$";
 export const TOOL_NAME_PATTERN = "^[A-Za-z][A-Za-z0-9_.-]{0,63}$";
 export const PERMISSION_NAME_PATTERN = "^[a-z][a-z0-9_.:-]{0,127}$";
+export const UUID_PATTERN =
+  "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
 
 export const ModelSettingsSchema = Type.Object(
   {
@@ -52,6 +54,7 @@ export const AgentConfigurationSchema = Type.Object(
     harnessVersion: Type.Optional(
       Type.String({ minLength: 1, maxLength: 64, pattern: HARNESS_VERSION_PATTERN }),
     ),
+    providerConnectionId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
     systemInstructions: Type.Optional(Type.String({ maxLength: 8000 })),
     modelSettings: Type.Optional(ModelSettingsSchema),
     tools: Type.Optional(Type.Array(ToolPermissionSchema, { maxItems: 64 })),
