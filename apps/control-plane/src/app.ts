@@ -9,6 +9,7 @@ import { executionRoutes } from "./executions/routes.ts";
 import { authRoutes } from "./identity/auth-routes.ts";
 import { createAuthenticationHook } from "./identity/authorization.ts";
 import { organizationRoutes } from "./identity/organization-routes.ts";
+import { ErrorResponseSchema } from "./identity/schemas.ts";
 import type { ProviderFetch } from "./providers/adapters.ts";
 import { providerRoutes } from "./providers/routes.ts";
 
@@ -49,29 +50,64 @@ export async function createApp(
       info: {
         title: "Kairo Control Plane API",
         version: "0.1.0",
-        description: "Identity, access, and agent management API for Kairo.",
+        description:
+          "REST API for authentication, organizations, agents, executions, and provider connections.",
       },
+      tags: [
+        { name: "System", description: "Service discovery and health." },
+        { name: "Authentication", description: "User registration, login, and sessions." },
+        { name: "Organizations", description: "Organization and membership management." },
+        { name: "Agents", description: "Agent configuration and lifecycle." },
+        { name: "Executions", description: "Agent execution requests and status." },
+        { name: "Providers", description: "Model provider connections and discovery." },
+      ],
+      security: [{ bearerAuth: [] }],
       components: {
         securitySchemes: {
           bearerAuth: {
             type: "http",
             scheme: "bearer",
             bearerFormat: "opaque",
+            description: "Opaque session token returned by the login endpoint.",
           },
         },
       },
     },
   });
 
-  app.get("/openapi.json", { config: { public: true } }, async () => app.swagger({ yaml: false }));
+  app.get(
+    "/openapi.json",
+    {
+      config: { public: true },
+      schema: {
+        tags: ["System"],
+        summary: "Get the OpenAPI document",
+        operationId: "getOpenApiDocument",
+        security: [],
+        response: {
+          200: Type.Any({ description: "OpenAPI document." }),
+          500: ErrorResponseSchema,
+        },
+      },
+    },
+    async () => app.swagger({ yaml: false }),
+  );
 
   app.get(
     "/health",
     {
       config: { public: true },
       schema: {
+        tags: ["System"],
+        summary: "Check service health",
+        operationId: "getHealth",
+        security: [],
         response: {
-          200: Type.Object({ status: Type.Literal("ok") }, { additionalProperties: false }),
+          200: Type.Object(
+            { status: Type.Literal("ok") },
+            { additionalProperties: false, description: "Service health." },
+          ),
+          500: ErrorResponseSchema,
         },
       },
     },

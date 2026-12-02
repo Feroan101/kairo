@@ -7,13 +7,6 @@ import {
   ProviderConnectionSettingsSchema,
 } from "./settings.ts";
 
-export const ProviderErrorResponseSchema = Type.Object(
-  {
-    error: Type.Object({ code: Type.String(), message: Type.String() }),
-  },
-  { additionalProperties: false },
-);
-
 export const ProviderConnectionParamsSchema = Type.Object(
   {
     ...OrganizationIdParamsSchema.properties,
@@ -30,7 +23,7 @@ export const CreateProviderConnectionBodySchema = Type.Object(
     baseUrl: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
     settings: Type.Optional(ProviderConnectionSettingsSchema),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New provider connection." },
 );
 
 export const UpdateProviderConnectionBodySchema = Type.Object(
@@ -40,14 +33,14 @@ export const UpdateProviderConnectionBodySchema = Type.Object(
     baseUrl: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
     settings: Type.Optional(ProviderConnectionSettingsSchema),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Provider connection updates." },
 );
 
 export const RotateProviderCredentialBodySchema = Type.Object(
   {
     credential: Type.String({ minLength: 1, maxLength: 4096 }),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New provider credential." },
 );
 
 export const ProviderConnectionSchema = Type.Object(
@@ -72,14 +65,14 @@ export const ProviderConnectionSchema = Type.Object(
     createdAt: Type.String(),
     updatedAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Provider connection without secrets." },
 );
 
 export const ProviderConnectionListResponseSchema = Type.Object(
   {
     connections: Type.Array(ProviderConnectionSchema),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Provider connections in the organization." },
 );
 
 export const ProviderModelSchema = Type.Object(
@@ -93,7 +86,7 @@ export const ProviderModelSchema = Type.Object(
     discoveredAt: Type.String(),
     lastSeenAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Model discovered for a provider connection." },
 );
 
 export const ProviderModelListResponseSchema = Type.Object(
@@ -103,7 +96,7 @@ export const ProviderModelListResponseSchema = Type.Object(
     discoverySupported: Type.Boolean(),
     models: Type.Array(ProviderModelSchema),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Models discovered for a provider connection." },
 );
 
 const ProviderResultCodeSchema = Type.Union(
@@ -118,7 +111,7 @@ export const ProviderValidationResponseSchema = Type.Object(
     checkedAt: Type.String(),
     status: Type.Union([Type.Literal("valid"), Type.Literal("invalid")]),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Provider connection validation result." },
 );
 
 export const ProviderDiscoveryResponseSchema = Type.Object(
@@ -130,5 +123,5 @@ export const ProviderDiscoveryResponseSchema = Type.Object(
     status: Type.Union([Type.Literal("valid"), Type.Literal("invalid")]),
     models: Type.Array(ProviderModelSchema),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Provider model discovery result." },
 );

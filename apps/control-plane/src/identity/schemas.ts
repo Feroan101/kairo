@@ -6,9 +6,12 @@ const EMAIL_PATTERN = "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$";
 
 export const ErrorResponseSchema = Type.Object(
   {
-    error: Type.Object({ code: Type.String(), message: Type.String() }),
+    error: Type.Object({
+      code: Type.String({ description: "Stable machine-readable error code." }),
+      message: Type.String({ description: "Human-readable error message." }),
+    }),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Error response." },
 );
 
 const UuidSchema = Type.String({ pattern: UUID_PATTERN });
@@ -25,7 +28,7 @@ export const UserSchema = Type.Object(
     displayName: Type.Union([Type.String(), Type.Null()]),
     createdAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "User account." },
 );
 
 export const RegisterBodySchema = Type.Object(
@@ -34,7 +37,7 @@ export const RegisterBodySchema = Type.Object(
     password: Type.String({ minLength: 12, maxLength: 256 }),
     displayName: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New user registration." },
 );
 
 export const LoginBodySchema = Type.Object(
@@ -42,7 +45,7 @@ export const LoginBodySchema = Type.Object(
     email: Type.String({ minLength: 3, maxLength: 254, pattern: EMAIL_PATTERN }),
     password: Type.String({ minLength: 1, maxLength: 256 }),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "User login credentials." },
 );
 
 export const LoginResponseSchema = Type.Object(
@@ -51,7 +54,7 @@ export const LoginResponseSchema = Type.Object(
     expiresAt: Type.String(),
     user: UserSchema,
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Authenticated session and user." },
 );
 
 export const SessionSchema = Type.Object(
@@ -60,12 +63,12 @@ export const SessionSchema = Type.Object(
     createdAt: Type.String(),
     expiresAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Active session." },
 );
 
 export const SessionListResponseSchema = Type.Object(
   { sessions: Type.Array(SessionSchema) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Active sessions for the current user." },
 );
 
 export const SessionIdParamsSchema = Type.Object(
@@ -80,7 +83,7 @@ export const OrganizationIdParamsSchema = Type.Object(
 
 export const CreateOrganizationBodySchema = Type.Object(
   { name: Type.String({ minLength: 1, maxLength: 200 }) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New organization details." },
 );
 
 export const OrganizationSchema = Type.Object(
@@ -90,12 +93,12 @@ export const OrganizationSchema = Type.Object(
     role: OrganizationRoleSchema,
     createdAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Organization and the current user's role." },
 );
 
 export const OrganizationListResponseSchema = Type.Object(
   { organizations: Type.Array(OrganizationSchema) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Organizations available to the current user." },
 );
 
 export const OrganizationMemberSchema = Type.Object(
@@ -106,12 +109,12 @@ export const OrganizationMemberSchema = Type.Object(
     role: OrganizationRoleSchema,
     joinedAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Organization member." },
 );
 
 export const MemberListResponseSchema = Type.Object(
   { members: Type.Array(OrganizationMemberSchema) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Members of the organization." },
 );
 
 export const AddMemberBodySchema = Type.Object(
@@ -119,7 +122,7 @@ export const AddMemberBodySchema = Type.Object(
     email: Type.String({ minLength: 3, maxLength: 254, pattern: EMAIL_PATTERN }),
     role: OrganizationRoleSchema,
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Existing user to add to the organization." },
 );
 
 export const MemberParamsSchema = Type.Object(
@@ -129,12 +132,12 @@ export const MemberParamsSchema = Type.Object(
 
 export const UpdateMemberRoleBodySchema = Type.Object(
   { role: OrganizationRoleSchema },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New organization role for the member." },
 );
 
 export const OkResponseSchema = Type.Object(
   { ok: Type.Literal(true) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Operation succeeded." },
 );
 
-export const NoContentResponseSchema = Type.Object({}, { additionalProperties: false });
+export const NoContentResponseSchema = Type.Null({ description: "No content." });

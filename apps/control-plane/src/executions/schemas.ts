@@ -29,12 +29,12 @@ export const CreateExecutionBodySchema = Type.Object(
     task: Type.String({ minLength: 1, maxLength: 10000 }),
     correlationId: Type.Optional(UuidSchema),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New agent execution request." },
 );
 
 export const CancelExecutionBodySchema = Type.Object(
   { reason: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Optional execution cancellation details." },
 );
 
 export const ExecutionSchema = Type.Object(
@@ -54,12 +54,12 @@ export const ExecutionSchema = Type.Object(
     createdAt: Type.String(),
     updatedAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Execution record and lifecycle state." },
 );
 
 export const ExecutionListResponseSchema = Type.Object(
   { executions: Type.Array(ExecutionSchema) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Executions in the organization." },
 );
 
 export const ExecutionErrorResponseSchema = ErrorResponseSchema;
