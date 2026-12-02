@@ -1,7 +1,7 @@
 import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
 import type { Database } from "../db/client.ts";
 import { createOrganizationRoleHook, getAuthenticationContext } from "../identity/authorization.ts";
-import { OrganizationIdParamsSchema } from "../identity/schemas.ts";
+import { ErrorResponseSchema, OrganizationIdParamsSchema } from "../identity/schemas.ts";
 import type { ProviderFetch } from "./adapters.ts";
 import { createProviderRateLimiter } from "./rate-limit.ts";
 import {
@@ -10,7 +10,6 @@ import {
   ProviderConnectionParamsSchema,
   ProviderConnectionSchema,
   ProviderDiscoveryResponseSchema,
-  ProviderErrorResponseSchema,
   ProviderModelListResponseSchema,
   ProviderValidationResponseSchema,
   RotateProviderCredentialBodySchema,
@@ -36,13 +35,11 @@ export interface ProviderRouteOptions {
 }
 
 const errorResponses = {
-  400: ProviderErrorResponseSchema,
-  401: ProviderErrorResponseSchema,
-  403: ProviderErrorResponseSchema,
-  404: ProviderErrorResponseSchema,
-  409: ProviderErrorResponseSchema,
-  429: ProviderErrorResponseSchema,
-  500: ProviderErrorResponseSchema,
+  400: ErrorResponseSchema,
+  401: ErrorResponseSchema,
+  403: ErrorResponseSchema,
+  404: ErrorResponseSchema,
+  500: ErrorResponseSchema,
 };
 
 export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = async (
@@ -62,9 +59,17 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Providers"],
+        summary: "Create a provider connection",
+        operationId: "createProviderConnection",
         params: OrganizationIdParamsSchema,
         body: CreateProviderConnectionBodySchema,
-        response: { 201: ProviderConnectionSchema, ...errorResponses },
+        response: {
+          201: ProviderConnectionSchema,
+          ...errorResponses,
+          409: ErrorResponseSchema,
+          429: ErrorResponseSchema,
+        },
       },
     },
     async (request, reply) => {
@@ -88,6 +93,9 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Providers"],
+        summary: "List provider connections",
+        operationId: "listProviderConnections",
         params: OrganizationIdParamsSchema,
         response: { 200: ProviderConnectionListResponseSchema, ...errorResponses },
       },
@@ -108,6 +116,9 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Providers"],
+        summary: "Get a provider connection",
+        operationId: "getProviderConnection",
         params: ProviderConnectionParamsSchema,
         response: { 200: ProviderConnectionSchema, ...errorResponses },
       },
@@ -128,9 +139,17 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Providers"],
+        summary: "Update a provider connection",
+        operationId: "updateProviderConnection",
         params: ProviderConnectionParamsSchema,
         body: UpdateProviderConnectionBodySchema,
-        response: { 200: ProviderConnectionSchema, ...errorResponses },
+        response: {
+          200: ProviderConnectionSchema,
+          ...errorResponses,
+          409: ErrorResponseSchema,
+          429: ErrorResponseSchema,
+        },
       },
     },
     async (request) => {
@@ -153,9 +172,16 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Providers"],
+        summary: "Rotate a provider credential",
+        operationId: "rotateProviderCredential",
         params: ProviderConnectionParamsSchema,
         body: RotateProviderCredentialBodySchema,
-        response: { 200: ProviderConnectionSchema, ...errorResponses },
+        response: {
+          200: ProviderConnectionSchema,
+          ...errorResponses,
+          429: ErrorResponseSchema,
+        },
       },
     },
     async (request) => {
@@ -175,8 +201,15 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Providers"],
+        summary: "Validate a provider connection",
+        operationId: "validateProviderConnection",
         params: ProviderConnectionParamsSchema,
-        response: { 200: ProviderValidationResponseSchema, ...errorResponses },
+        response: {
+          200: ProviderValidationResponseSchema,
+          ...errorResponses,
+          429: ErrorResponseSchema,
+        },
       },
     },
     async (request) => {
@@ -195,8 +228,15 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Providers"],
+        summary: "Discover provider models",
+        operationId: "discoverProviderModels",
         params: ProviderConnectionParamsSchema,
-        response: { 200: ProviderDiscoveryResponseSchema, ...errorResponses },
+        response: {
+          200: ProviderDiscoveryResponseSchema,
+          ...errorResponses,
+          429: ErrorResponseSchema,
+        },
       },
     },
     async (request) => {
@@ -215,6 +255,9 @@ export const providerRoutes: FastifyPluginAsyncTypebox<ProviderRouteOptions> = a
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Providers"],
+        summary: "List provider models",
+        operationId: "listProviderModels",
         params: ProviderConnectionParamsSchema,
         response: { 200: ProviderModelListResponseSchema, ...errorResponses },
       },

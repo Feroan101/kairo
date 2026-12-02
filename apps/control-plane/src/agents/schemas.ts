@@ -42,7 +42,7 @@ export const AgentConfigurationInputSchema = Type.Object(
     executionPolicy: ExecutionPolicySchema,
     memoryScope: MemoryScopeSchema,
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Agent model, tools, and execution policy." },
 );
 
 export const AgentParamsSchema = Type.Object(
@@ -56,7 +56,7 @@ export const CreateAgentBodySchema = Type.Object(
     description: Type.Optional(Type.Union([Type.String({ maxLength: 2000 }), Type.Null()])),
     configuration: AgentConfigurationInputSchema,
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New agent configuration." },
 );
 
 export const UpdateAgentBodySchema = Type.Object(
@@ -65,12 +65,12 @@ export const UpdateAgentBodySchema = Type.Object(
     description: Type.Optional(Type.Union([Type.String({ maxLength: 2000 }), Type.Null()])),
     configuration: Type.Optional(AgentConfigurationInputSchema),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Agent configuration updates." },
 );
 
 export const UpdateAgentStatusBodySchema = Type.Object(
   { status: AgentStatusSchema },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "New agent status." },
 );
 
 export const AgentSchema = Type.Object(
@@ -85,12 +85,12 @@ export const AgentSchema = Type.Object(
     createdAt: Type.String(),
     updatedAt: Type.String(),
   },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Agent configuration and lifecycle state." },
 );
 
 export const AgentListResponseSchema = Type.Object(
   { agents: Type.Array(AgentSchema) },
-  { additionalProperties: false },
+  { additionalProperties: false, description: "Agents in the organization." },
 );
 
 export const AgentErrorResponseSchema = ErrorResponseSchema;

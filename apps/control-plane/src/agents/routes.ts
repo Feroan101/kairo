@@ -1,9 +1,8 @@
 import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
-import { Type } from "@sinclair/typebox";
 import type { Database } from "../db/client.ts";
 import { notFound } from "../errors.ts";
 import { createOrganizationRoleHook, getAuthenticationContext } from "../identity/authorization.ts";
-import { OrganizationIdParamsSchema } from "../identity/schemas.ts";
+import { NoContentResponseSchema, OrganizationIdParamsSchema } from "../identity/schemas.ts";
 import {
   AgentListResponseSchema,
   AgentParamsSchema,
@@ -43,6 +42,9 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Agents"],
+        summary: "Create an agent",
+        operationId: "createAgent",
         params: OrganizationIdParamsSchema,
         body: CreateAgentBodySchema,
         response: {
@@ -51,6 +53,7 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -72,12 +75,17 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Agents"],
+        summary: "List agents",
+        operationId: "listAgents",
         params: OrganizationIdParamsSchema,
         response: {
           200: AgentListResponseSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -92,12 +100,17 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Agents"],
+        summary: "Get an agent",
+        operationId: "getAgent",
         params: AgentParamsSchema,
         response: {
           200: AgentSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -115,6 +128,9 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Agents"],
+        summary: "Update an agent",
+        operationId: "updateAgent",
         params: AgentParamsSchema,
         body: UpdateAgentBodySchema,
         response: {
@@ -123,6 +139,7 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -148,6 +165,9 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Agents"],
+        summary: "Update an agent status",
+        operationId: "updateAgentStatus",
         params: AgentParamsSchema,
         body: UpdateAgentStatusBodySchema,
         response: {
@@ -156,6 +176,7 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -179,12 +200,17 @@ export const agentRoutes: FastifyPluginAsyncTypebox<AgentRouteOptions> = async (
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Agents"],
+        summary: "Archive an agent",
+        operationId: "archiveAgent",
         params: AgentParamsSchema,
         response: {
-          204: Type.Null(),
+          204: NoContentResponseSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },

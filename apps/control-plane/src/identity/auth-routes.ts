@@ -1,5 +1,4 @@
 import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
-import { Type } from "@sinclair/typebox";
 import type { ServerConfig } from "../config.ts";
 import type { Database } from "../db/client.ts";
 import { notFound } from "../errors.ts";
@@ -8,6 +7,7 @@ import {
   ErrorResponseSchema,
   LoginBodySchema,
   LoginResponseSchema,
+  NoContentResponseSchema,
   RegisterBodySchema,
   SessionIdParamsSchema,
   SessionListResponseSchema,
@@ -34,11 +34,16 @@ export const authRoutes: FastifyPluginAsyncTypebox<IdentityRouteOptions> = async
     {
       config: { public: true },
       schema: {
+        tags: ["Authentication"],
+        summary: "Register a user",
+        operationId: "registerUser",
+        security: [],
         body: RegisterBodySchema,
         response: {
           201: UserSchema,
           400: ErrorResponseSchema,
           409: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -53,11 +58,16 @@ export const authRoutes: FastifyPluginAsyncTypebox<IdentityRouteOptions> = async
     {
       config: { public: true },
       schema: {
+        tags: ["Authentication"],
+        summary: "Log in",
+        operationId: "loginUser",
+        security: [],
         body: LoginBodySchema,
         response: {
           200: LoginResponseSchema,
           400: ErrorResponseSchema,
           401: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -81,7 +91,16 @@ export const authRoutes: FastifyPluginAsyncTypebox<IdentityRouteOptions> = async
   app.get(
     "/v1/auth/me",
     {
-      schema: { response: { 200: UserSchema, 401: ErrorResponseSchema } },
+      schema: {
+        tags: ["Authentication"],
+        summary: "Get the current user",
+        operationId: "getCurrentUser",
+        response: {
+          200: UserSchema,
+          401: ErrorResponseSchema,
+          500: ErrorResponseSchema,
+        },
+      },
     },
     async (request) => {
       const context = getAuthenticationContext(request);
@@ -97,7 +116,16 @@ export const authRoutes: FastifyPluginAsyncTypebox<IdentityRouteOptions> = async
   app.get(
     "/v1/auth/sessions",
     {
-      schema: { response: { 200: SessionListResponseSchema, 401: ErrorResponseSchema } },
+      schema: {
+        tags: ["Authentication"],
+        summary: "List active sessions",
+        operationId: "listSessions",
+        response: {
+          200: SessionListResponseSchema,
+          401: ErrorResponseSchema,
+          500: ErrorResponseSchema,
+        },
+      },
     },
     async (request) => {
       const context = getAuthenticationContext(request);
@@ -116,8 +144,17 @@ export const authRoutes: FastifyPluginAsyncTypebox<IdentityRouteOptions> = async
     "/v1/auth/sessions/:sessionId",
     {
       schema: {
+        tags: ["Authentication"],
+        summary: "Revoke a session",
+        operationId: "revokeSession",
         params: SessionIdParamsSchema,
-        response: { 204: Type.Null(), 401: ErrorResponseSchema, 404: ErrorResponseSchema },
+        response: {
+          204: NoContentResponseSchema,
+          400: ErrorResponseSchema,
+          401: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
+        },
       },
     },
     async (request, reply) => {
@@ -139,7 +176,16 @@ export const authRoutes: FastifyPluginAsyncTypebox<IdentityRouteOptions> = async
   app.post(
     "/v1/auth/logout",
     {
-      schema: { response: { 204: Type.Null(), 401: ErrorResponseSchema } },
+      schema: {
+        tags: ["Authentication"],
+        summary: "Log out",
+        operationId: "logoutSession",
+        response: {
+          204: NoContentResponseSchema,
+          401: ErrorResponseSchema,
+          500: ErrorResponseSchema,
+        },
+      },
     },
     async (request, reply) => {
       const context = getAuthenticationContext(request);

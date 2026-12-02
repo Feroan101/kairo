@@ -1,5 +1,4 @@
 import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
-import { Type } from "@sinclair/typebox";
 import type { Database } from "../db/client.ts";
 import { notFound } from "../errors.ts";
 import { createOrganizationRoleHook, getAuthenticationContext } from "./authorization.ts";
@@ -9,6 +8,7 @@ import {
   ErrorResponseSchema,
   MemberListResponseSchema,
   MemberParamsSchema,
+  NoContentResponseSchema,
   OrganizationIdParamsSchema,
   OrganizationListResponseSchema,
   OrganizationMemberSchema,
@@ -40,11 +40,15 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
     "/v1/organizations",
     {
       schema: {
+        tags: ["Organizations"],
+        summary: "Create an organization",
+        operationId: "createOrganization",
         body: CreateOrganizationBodySchema,
         response: {
           201: OrganizationSchema,
           400: ErrorResponseSchema,
           401: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -60,7 +64,16 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
   app.get(
     "/v1/organizations",
     {
-      schema: { response: { 200: OrganizationListResponseSchema, 401: ErrorResponseSchema } },
+      schema: {
+        tags: ["Organizations"],
+        summary: "List organizations",
+        operationId: "listOrganizations",
+        response: {
+          200: OrganizationListResponseSchema,
+          401: ErrorResponseSchema,
+          500: ErrorResponseSchema,
+        },
+      },
     },
     async (request) => {
       const context = getAuthenticationContext(request);
@@ -79,12 +92,17 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Organizations"],
+        summary: "Get an organization",
+        operationId: "getOrganization",
         params: OrganizationIdParamsSchema,
         response: {
           200: OrganizationSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -107,12 +125,17 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Organizations"],
+        summary: "List organization members",
+        operationId: "listOrganizationMembers",
         params: OrganizationIdParamsSchema,
         response: {
           200: MemberListResponseSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -132,6 +155,9 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Organizations"],
+        summary: "Add an organization member",
+        operationId: "addOrganizationMember",
         params: OrganizationIdParamsSchema,
         body: AddMemberBodySchema,
         response: {
@@ -141,6 +167,7 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
           409: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -171,6 +198,9 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Organizations"],
+        summary: "Update an organization member role",
+        operationId: "updateOrganizationMemberRole",
         params: MemberParamsSchema,
         body: UpdateMemberRoleBodySchema,
         response: {
@@ -180,6 +210,7 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
           409: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -210,13 +241,18 @@ export const organizationRoutes: FastifyPluginAsyncTypebox<OrganizationRouteOpti
     {
       preHandler: createOrganizationRoleHook(database, "admin"),
       schema: {
+        tags: ["Organizations"],
+        summary: "Remove an organization member",
+        operationId: "removeOrganizationMember",
         params: MemberParamsSchema,
         response: {
-          204: Type.Null(),
+          204: NoContentResponseSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
           409: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },

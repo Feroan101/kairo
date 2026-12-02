@@ -45,6 +45,9 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Executions"],
+        summary: "Create an execution",
+        operationId: "createExecution",
         params: OrganizationIdParamsSchema,
         body: CreateExecutionBodySchema,
         response: {
@@ -54,6 +57,7 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
           409: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -75,12 +79,17 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Executions"],
+        summary: "List executions",
+        operationId: "listExecutions",
         params: OrganizationIdParamsSchema,
         response: {
           200: ExecutionListResponseSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -95,12 +104,17 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Executions"],
+        summary: "Get an execution",
+        operationId: "getExecution",
         params: ExecutionParamsSchema,
         response: {
           200: ExecutionSchema,
+          400: ErrorResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
@@ -122,6 +136,9 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
     {
       preHandler: createOrganizationRoleHook(database, "member"),
       schema: {
+        tags: ["Executions"],
+        summary: "Cancel an execution",
+        operationId: "cancelExecution",
         params: ExecutionParamsSchema,
         body: CancelExecutionBodySchema,
         response: {
@@ -131,6 +148,7 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
           409: ErrorResponseSchema,
+          500: ErrorResponseSchema,
         },
       },
     },
