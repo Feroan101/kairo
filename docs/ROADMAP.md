@@ -207,7 +207,7 @@ Additional provider adapters follow the same interface.
 
 ### Deliverables
 
-#### 6.1 Worker registration
+#### 6.1 Worker registration (complete)
 
 - Worker identity and registration.
 - Authenticated outbound WebSocket connections.

@@ -56,14 +56,34 @@ Provider management routes:
 | `POST` | `/v1/organizations/:organizationId/providers/:providerId/discover` | organization admin |
 | `GET` | `/v1/organizations/:organizationId/providers/:providerId/models` | organization member |
 
+Worker management routes:
+
+| Method | Path | Access |
+| --- | --- | --- |
+| `POST` | `/v1/organizations/:organizationId/workers` | organization admin |
+| `GET` | `/v1/organizations/:organizationId/workers` | organization member |
+| `GET` | `/v1/organizations/:organizationId/workers/:workerId` | organization member |
+| `PATCH` | `/v1/organizations/:organizationId/workers/:workerId` | organization admin |
+| `POST` | `/v1/organizations/:organizationId/workers/:workerId/credential` | organization admin |
+
 Authenticated routes use `Authorization: Bearer <token>`.
  Passwords are hashed with scrypt, session tokens are stored only as SHA-256 hashes, and authorization failures are denied by default. The last owner of an organization cannot be demoted or removed. `GET /health` and `GET /openapi.json` are public.
+
+## Worker registration
+
+Workers are organization-scoped identities. Registering a worker through `POST /v1/organizations/:organizationId/workers` returns a 32-byte bearer token exactly once; only its SHA-256 hash is stored. Tokens can be rotated, and workers can be disabled or re-enabled by organization administrators. Disabling a worker closes its active connection, and rotating a credential closes the connection authenticated with the old token.
+
+Workers connect outbound to `GET /v1/workers/connect` with `Authorization: Bearer <worker-token>` and do not need inbound network access. The control plane validates the credential before upgrading the request, rejects disabled workers, and enforces one active connection per worker by replacing and closing the previous connection. The WebSocket accepts at most 64 KiB per message.
+
+The protocol uses the shared message envelope fields `messageId`, `type`, `schemaVersion`, `createdAt`, and `payload`. After connecting, the control plane sends `worker.registered` with the connection identifier, worker identity, heartbeat interval, timeout, and server time. The worker sends `worker.heartbeat` messages containing its health (`healthy` or `degraded`), active execution count, and optional capabilities (runtime, versions, CPU, memory, concurrency limit, and labels). The control plane acknowledges each heartbeat with `worker.heartbeat.ack` and updates the worker's status, health, capabilities, active execution count, and last heartbeat time. Malformed or unsupported messages produce `worker.error` and close the connection with code `4400`.
+
+A sweeper marks workers `offline` when a heartbeat is not received within the configured timeout. Connection close also marks the worker offline. WebSocket close codes distinguish invalid messages (`4400`), rotated credentials (`4401`), unavailable or disabled workers (`4403`), heartbeat timeouts (`4408`), replaced connections (`4409`), and server shutdown (`1001`). Worker connection, disconnection, heartbeat timeout, registration, credential rotation, and enablement changes are recorded as audit events. Plaintext worker tokens are never stored or logged.
 
 ## Database foundation
 
 The database layer lives in `src/db`:
 
-- `schema.ts` — Drizzle tables, enums, indexes, and constraints for users, sessions, audit events, organizations, memberships, agents, executions, provider connections, and discovered provider models.
+- `schema.ts` — Drizzle tables, enums, indexes, and constraints for users, sessions, audit events, organizations, memberships, agents, executions, workers, provider connections, and discovered provider models.
 - `config.ts` — database environment variable validation using TypeBox.
 - `client.ts` — reusable, closable Drizzle/postgres.js connection factory and connection check.
 
