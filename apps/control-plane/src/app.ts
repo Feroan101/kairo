@@ -1,4 +1,5 @@
 import swagger from "@fastify/swagger";
+import websocket from "@fastify/websocket";
 import { Type } from "@sinclair/typebox";
 import Fastify, { type FastifyInstance } from "fastify";
 import { agentRoutes } from "./agents/routes.ts";
@@ -12,11 +13,16 @@ import { organizationRoutes } from "./identity/organization-routes.ts";
 import { ErrorResponseSchema } from "./identity/schemas.ts";
 import type { ProviderFetch } from "./providers/adapters.ts";
 import { providerRoutes } from "./providers/routes.ts";
+import { WorkerConnectionManager } from "./workers/manager.ts";
+import { workerRoutes } from "./workers/routes.ts";
 
 export interface AppOptions {
   serverConfig?: ServerConfig;
   logger?: boolean;
   providerFetch?: ProviderFetch;
+  workerHeartbeatIntervalSeconds?: number;
+  workerHeartbeatTimeoutSeconds?: number;
+  workerStaleCheckIntervalMs?: number;
 }
 
 export async function createApp(
@@ -42,6 +48,18 @@ export async function createApp(
   });
 
   registerErrorHandling(app);
+  await app.register(websocket, { options: { maxPayload: 64 * 1024 } });
+
+  const workerManager = new WorkerConnectionManager(database, {
+    heartbeatIntervalSeconds: options.workerHeartbeatIntervalSeconds,
+    heartbeatTimeoutSeconds: options.workerHeartbeatTimeoutSeconds,
+    staleCheckIntervalMs: options.workerStaleCheckIntervalMs,
+    logger: app.log,
+  });
+  app.addHook("onClose", async () => {
+    await workerManager.close();
+  });
+
   app.addHook("preHandler", createAuthenticationHook(database));
 
   await app.register(swagger, {
@@ -51,7 +69,7 @@ export async function createApp(
         title: "Kairo Control Plane API",
         version: "0.1.0",
         description:
-          "REST API for authentication, organizations, agents, executions, and provider connections.",
+          "REST API for authentication, organizations, agents, executions, provider connections, and workers.",
       },
       tags: [
         { name: "System", description: "Service discovery and health." },
@@ -60,6 +78,7 @@ export async function createApp(
         { name: "Agents", description: "Agent configuration and lifecycle." },
         { name: "Executions", description: "Agent execution requests and status." },
         { name: "Providers", description: "Model provider connections and discovery." },
+        { name: "Workers", description: "Worker registration, credentials, and health." },
       ],
       security: [{ bearerAuth: [] }],
       components: {
@@ -127,6 +146,7 @@ export async function createApp(
     providerBaseUrlAllowlist: serverConfig.providerBaseUrlAllowlist,
     fetchImpl: options.providerFetch,
   });
+  await app.register(workerRoutes, { database, manager: workerManager });
 
   return app;
 }
