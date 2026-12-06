@@ -3,6 +3,7 @@ import {
   boolean,
   check,
   index,
+  integer,
   jsonb,
   pgEnum,
   pgTable,
@@ -17,6 +18,7 @@ import {
   PROVIDER_TYPES,
   type ProviderConnectionSettings,
 } from "../providers/settings.ts";
+import type { WorkerCapabilities } from "../workers/protocol.ts";
 import type { AgentConfiguration } from "./agent-configuration.ts";
 
 export const organizationRole = pgEnum("organization_role", ["owner", "admin", "member"]);
@@ -40,6 +42,8 @@ export const providerValidationStatus = pgEnum("provider_validation_status", [
   "valid",
   "invalid",
 ]);
+export const workerStatus = pgEnum("worker_status", ["pending", "online", "offline", "disabled"]);
+export const workerHealth = pgEnum("worker_health", ["unknown", "healthy", "degraded"]);
 
 export const users = pgTable(
   "users",
@@ -218,6 +222,50 @@ export const executions = pgTable(
     check(
       "executions_finished_after_created",
       sql`${table.finishedAt} is null or ${table.finishedAt} >= ${table.createdAt}`,
+    ),
+  ],
+);
+
+export const workers = pgTable(
+  "workers",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    name: text("name").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    connectionId: uuid("connection_id"),
+    status: workerStatus("status").notNull().default("pending"),
+    health: workerHealth("health").notNull().default("unknown"),
+    capabilities: jsonb("capabilities").$type<WorkerCapabilities>().notNull().default({}),
+    activeExecutions: integer("active_executions").notNull().default(0),
+    lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true }),
+    connectedAt: timestamp("connected_at", { withTimezone: true }),
+    disconnectedAt: timestamp("disconnected_at", { withTimezone: true }),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("workers_organization_name_unique").on(table.organizationId, table.name),
+    uniqueIndex("workers_token_hash_unique").on(table.tokenHash),
+    index("workers_organization_status_idx").on(table.organizationId, table.status),
+    check("workers_name_not_empty", sql`length(btrim(${table.name})) > 0`),
+    check("workers_token_hash_format", sql`${table.tokenHash} ~ '^[a-f0-9]{64}$'`),
+    check("workers_active_executions_non_negative", sql`${table.activeExecutions} >= 0`),
+    check(
+      "workers_capabilities_no_secrets",
+      sql`not (${table.capabilities} ?| array['apiKey', 'api_key', 'credentials', 'credential', 'secret', 'password', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'authorization', 'token'])`,
+    ),
+    check(
+      "workers_disconnected_after_connected",
+      sql`${table.disconnectedAt} is null or ${table.connectedAt} is null or ${table.disconnectedAt} >= ${table.connectedAt}`,
     ),
   ],
 );

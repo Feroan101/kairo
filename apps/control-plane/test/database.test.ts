@@ -121,6 +121,7 @@ describe("PostgreSQL database foundation", () => {
       "provider_models",
       "sessions",
       "users",
+      "workers",
     ]);
 
     const userColumns = await database().execute<{

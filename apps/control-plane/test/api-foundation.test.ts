@@ -84,7 +84,15 @@ describe("API foundation", () => {
 
     const tagNames = new Set(document.tags?.map((tag) => tag.name));
     expect(tagNames).toEqual(
-      new Set(["System", "Authentication", "Organizations", "Agents", "Executions", "Providers"]),
+      new Set([
+        "System",
+        "Authentication",
+        "Organizations",
+        "Agents",
+        "Executions",
+        "Providers",
+        "Workers",
+      ]),
     );
 
     const operationIds = new Set<string>();
