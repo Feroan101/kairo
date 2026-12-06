@@ -1,6 +1,8 @@
 import { Type } from "@sinclair/typebox";
 import { WorkerCapabilitiesSchema } from "./protocol.ts";
 
+const UUID_PATTERN =
+  "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
 const WORKER_STATUSES = ["pending", "online", "offline", "disabled"] as const;
 const WORKER_HEALTHS = ["unknown", "healthy", "degraded"] as const;
 
@@ -34,7 +36,10 @@ export const WorkerListResponseSchema = Type.Object(
 );
 
 export const WorkerParamsSchema = Type.Object(
-  { organizationId: Type.String(), workerId: Type.String() },
+  {
+    organizationId: Type.String({ pattern: UUID_PATTERN }),
+    workerId: Type.String({ pattern: UUID_PATTERN }),
+  },
   { additionalProperties: false },
 );
 

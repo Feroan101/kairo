@@ -59,6 +59,7 @@ export async function createApp(
   app.addHook("onClose", async () => {
     await workerManager.close();
   });
+  void workerManager.start();
 
   app.addHook("preHandler", createAuthenticationHook(database));
 

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket, { type RawData } from "ws";
 import { createApp } from "../src/app.ts";
-import { getWorker, type WorkerSummary } from "../src/workers/service.ts";
+import { auditEvents, workers } from "../src/db/schema.ts";
+import { getWorker, rotateWorkerCredential, type WorkerSummary } from "../src/workers/service.ts";
 import { createTestDatabase, type TestDatabase } from "./helpers/database.ts";
 
 interface UserResponse {
@@ -324,10 +326,16 @@ describe("worker WebSocket protocol", () => {
     });
 
     socket.close(1000, "done");
-    await waitFor(
+    const offline = await waitFor(
       () => readWorker(organization.id, created.worker.id),
       (worker) => worker?.status === "offline",
     );
+    expect(offline).toMatchObject({ health: "unknown", activeExecutions: 0 });
+    const [row] = await database()
+      .database.db.select()
+      .from(workers)
+      .where(eq(workers.id, created.worker.id));
+    expect(row?.connectionId).toBeNull();
   });
 
   it("rejects missing, invalid, disabled, and stale credentials", async () => {
@@ -389,7 +397,49 @@ describe("worker WebSocket protocol", () => {
 
     const worker = await readWorker(organization.id, created.worker.id);
     expect(worker?.status).toBe("online");
+
+    const replacementAudits = await waitFor(
+      () =>
+        database()
+          .database.db.select()
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.action, "worker.connection_replaced"),
+              eq(auditEvents.targetId, created.worker.id),
+            ),
+          ),
+      (rows) => rows.length > 0,
+    );
+    expect(replacementAudits).toHaveLength(1);
     second.close();
+  });
+
+  it("invalidates a local connection when another instance rotates its credential", async () => {
+    const owner = await setupUser("worker-ws-cross-instance");
+    const organization = await createOrganization(owner.token);
+    const created = await registerWorker(owner.token, organization.id);
+
+    const socket = await connect(created.token);
+    expect((await nextMessage(socket)).type).toBe("worker.registered");
+    sendHeartbeat(socket);
+    expect((await nextMessage(socket)).type).toBe("worker.heartbeat.ack");
+
+    const closed = nextClose(socket);
+    const rotated = await rotateWorkerCredential(database().database, {
+      organizationId: organization.id,
+      workerId: created.worker.id,
+      actorUserId: owner.user.id,
+    });
+    expect(rotated).toBeDefined();
+
+    sendHeartbeat(socket);
+    await expect(closed).resolves.toMatchObject({ code: 4403 });
+    const worker = await waitFor(
+      () => readWorker(organization.id, created.worker.id),
+      (current) => current?.status === "offline",
+    );
+    expect(worker).toMatchObject({ health: "unknown", activeExecutions: 0 });
   });
 
   it("closes connections that stop sending heartbeats and marks them offline", async () => {

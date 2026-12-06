@@ -292,6 +292,32 @@ describe("worker registration API", () => {
     expect(duplicate.statusCode).toBe(409);
   });
 
+  it("rejects malformed organization and worker identifiers", async () => {
+    const owner = await setupUser("worker-api-identifiers");
+    const organization = await createOrganization(owner.token);
+
+    const invalidOrganization = await server().inject({
+      method: "GET",
+      url: workersUrl("not-a-uuid"),
+      headers: auth(owner.token),
+    });
+    expect(invalidOrganization.statusCode).toBe(400);
+
+    const invalidWorker = await server().inject({
+      method: "GET",
+      url: workersUrl(organization.id, "not-a-uuid"),
+      headers: auth(owner.token),
+    });
+    expect(invalidWorker.statusCode).toBe(400);
+
+    const invalidCredential = await server().inject({
+      method: "POST",
+      url: `${workersUrl(organization.id, "not-a-uuid")}/credential`,
+      headers: auth(owner.token),
+    });
+    expect(invalidCredential.statusCode).toBe(400);
+  });
+
   it("rotates credentials and tracks enablement state", async () => {
     const owner = await setupUser("worker-api-lifecycle");
     const admin = await setupUser("worker-api-lifecycle-admin");

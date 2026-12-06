@@ -1,4 +1,4 @@
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, isNull, lt, ne, or } from "drizzle-orm";
 import type { Database } from "../db/client.ts";
 import { workers } from "../db/schema.ts";
 import { conflict, HttpError } from "../errors.ts";
@@ -133,29 +133,38 @@ export async function setWorkerEnabled(
     enabled: boolean;
   },
 ): Promise<WorkerSummary | undefined> {
-  const [current] = await database.db
-    .select()
-    .from(workers)
-    .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
-    .limit(1);
-  if (!current) {
-    return undefined;
-  }
+  const updated = await database.db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(workers)
+      .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
+      .for("update")
+      .limit(1);
+    if (!current) {
+      return undefined;
+    }
 
-  const status = input.enabled
-    ? current.status === "disabled"
-      ? "offline"
-      : current.status
-    : "disabled";
+    const [row] = await tx
+      .update(workers)
+      .set(
+        input.enabled
+          ? {
+              status: current.status === "disabled" ? "offline" : current.status,
+              ...(current.status === "disabled" ? { health: "unknown", activeExecutions: 0 } : {}),
+            }
+          : {
+              status: "disabled",
+              connectionId: null,
+              health: "unknown",
+              activeExecutions: 0,
+              disconnectedAt: new Date(),
+            },
+      )
+      .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
+      .returning();
 
-  const [updated] = await database.db
-    .update(workers)
-    .set({
-      status,
-      disconnectedAt: input.enabled ? current.disconnectedAt : new Date(),
-    })
-    .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
-    .returning();
+    return row;
+  });
   if (!updated) {
     return undefined;
   }
@@ -180,11 +189,32 @@ export async function rotateWorkerCredential(
   },
 ): Promise<{ worker: WorkerSummary; token: string } | undefined> {
   const credential = createWorkerToken();
-  const [updated] = await database.db
-    .update(workers)
-    .set({ tokenHash: credential.tokenHash })
-    .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
-    .returning();
+  const updated = await database.db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(workers)
+      .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
+      .for("update")
+      .limit(1);
+    if (!current) {
+      return undefined;
+    }
+
+    const online = current.status === "online";
+    const [row] = await tx
+      .update(workers)
+      .set({
+        tokenHash: credential.tokenHash,
+        connectionId: null,
+        health: "unknown",
+        activeExecutions: 0,
+        ...(online ? { status: "offline" as const, disconnectedAt: new Date() } : {}),
+      })
+      .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
+      .returning();
+
+    return row;
+  });
   if (!updated) {
     return undefined;
   }
@@ -202,19 +232,32 @@ export async function rotateWorkerCredential(
 
 export async function markWorkerConnected(
   database: Database,
-  workerId: string,
-  now: Date = new Date(),
+  input: {
+    workerId: string;
+    connectionId: string;
+    tokenHash: string;
+    now?: Date;
+  },
 ): Promise<boolean> {
+  const now = input.now ?? new Date();
   const updated = await database.db
     .update(workers)
     .set({
       status: "online",
       health: "unknown",
+      activeExecutions: 0,
+      connectionId: input.connectionId,
       lastHeartbeatAt: now,
       connectedAt: now,
       disconnectedAt: null,
     })
-    .where(and(eq(workers.id, workerId), ne(workers.status, "disabled")))
+    .where(
+      and(
+        eq(workers.id, input.workerId),
+        eq(workers.tokenHash, input.tokenHash),
+        ne(workers.status, "disabled"),
+      ),
+    )
     .returning({ id: workers.id });
 
   return updated.length > 0;
@@ -224,6 +267,7 @@ export async function markWorkerHeartbeat(
   database: Database,
   input: {
     workerId: string;
+    connectionId: string;
     health: WorkerHealthReported;
     activeExecutions: number;
     capabilities?: WorkerCapabilities | undefined;
@@ -239,7 +283,13 @@ export async function markWorkerHeartbeat(
       lastHeartbeatAt: input.now ?? new Date(),
       ...(input.capabilities ? { capabilities: input.capabilities } : {}),
     })
-    .where(and(eq(workers.id, input.workerId), eq(workers.status, "online")))
+    .where(
+      and(
+        eq(workers.id, input.workerId),
+        eq(workers.status, "online"),
+        eq(workers.connectionId, input.connectionId),
+      ),
+    )
     .returning({ id: workers.id });
 
   return updated.length > 0;
@@ -247,14 +297,60 @@ export async function markWorkerHeartbeat(
 
 export async function markWorkerDisconnected(
   database: Database,
-  workerId: string,
-  now: Date = new Date(),
+  input: {
+    workerId: string;
+    connectionId: string;
+    now?: Date;
+  },
 ): Promise<boolean> {
   const updated = await database.db
     .update(workers)
-    .set({ status: "offline", disconnectedAt: now })
-    .where(and(eq(workers.id, workerId), eq(workers.status, "online")))
+    .set({
+      status: "offline",
+      health: "unknown",
+      activeExecutions: 0,
+      connectionId: null,
+      disconnectedAt: input.now ?? new Date(),
+    })
+    .where(
+      and(
+        eq(workers.id, input.workerId),
+        eq(workers.status, "online"),
+        eq(workers.connectionId, input.connectionId),
+      ),
+    )
     .returning({ id: workers.id });
 
   return updated.length > 0;
+}
+
+export async function markStaleWorkersOffline(
+  database: Database,
+  input: {
+    timeoutMs: number;
+    now?: Date;
+  },
+): Promise<Array<{ id: string; organizationId: string }>> {
+  const now = input.now ?? new Date();
+  const cutoff = new Date(now.getTime() - input.timeoutMs);
+  return database.db
+    .update(workers)
+    .set({
+      status: "offline",
+      health: "unknown",
+      activeExecutions: 0,
+      connectionId: null,
+      disconnectedAt: now,
+    })
+    .where(
+      and(
+        eq(workers.status, "online"),
+        or(
+          isNull(workers.connectionId),
+          isNull(workers.lastHeartbeatAt),
+          lt(workers.lastHeartbeatAt, cutoff),
+        ),
+      ),
+    )
+    .returning({ id: workers.id, organizationId: workers.organizationId });
 }

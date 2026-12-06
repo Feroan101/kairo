@@ -15,7 +15,12 @@ import {
   WorkerHeartbeatMessageSchema,
   type WorkerServerMessage,
 } from "./protocol.ts";
-import { markWorkerConnected, markWorkerDisconnected, markWorkerHeartbeat } from "./service.ts";
+import {
+  markStaleWorkersOffline,
+  markWorkerConnected,
+  markWorkerDisconnected,
+  markWorkerHeartbeat,
+} from "./service.ts";
 
 const WS_OPEN = 1;
 const WS_CLOSING = 2;
@@ -45,6 +50,7 @@ interface ActiveConnection {
   socket: WebSocket;
   lastHeartbeatAt: number;
   ready: Promise<void>;
+  replacedExisting: boolean;
 }
 
 function serverMessage<T extends WorkerServerMessage["type"]>(
@@ -84,6 +90,8 @@ export class WorkerConnectionManager {
   private readonly logger: WorkerLogger;
   private readonly timer: NodeJS.Timeout;
   private closed = false;
+  private sweeping = false;
+  private readonly establishing = new Map<string, Promise<void>>();
 
   constructor(
     private readonly database: Database,
@@ -102,8 +110,14 @@ export class WorkerConnectionManager {
       25,
       Math.floor(options.staleCheckIntervalMs ?? WORKER_STALE_CHECK_INTERVAL_MS),
     );
-    this.timer = setInterval(() => this.sweepStale(), staleCheckIntervalMs);
+    this.timer = setInterval(() => {
+      void this.sweepStale();
+    }, staleCheckIntervalMs);
     this.timer.unref();
+  }
+
+  async start(): Promise<void> {
+    await this.sweepStale();
   }
 
   accept(socket: WebSocket, worker: WorkerIdentity): void {
@@ -124,6 +138,7 @@ export class WorkerConnectionManager {
       socket,
       lastHeartbeatAt: Date.now(),
       ready,
+      replacedExisting: previous !== undefined,
     };
 
     this.connections.set(worker.id, connection);
@@ -144,14 +159,24 @@ export class WorkerConnectionManager {
       this.logger.warn({ err: error, workerId: worker.id }, "Worker socket error");
     });
 
-    void this.establish(connection).finally(() => {
+    const prior = this.establishing.get(worker.id) ?? Promise.resolve();
+    const run = prior.catch(() => undefined).then(() => this.establish(connection));
+    this.establishing.set(worker.id, run);
+    void run.finally(() => {
+      if (this.establishing.get(worker.id) === run) {
+        this.establishing.delete(worker.id);
+      }
       resolveReady?.();
     });
   }
 
-  closeWorker(workerId: string, code: number, reason: string): void {
+  connectionId(workerId: string): string | undefined {
+    return this.connections.get(workerId)?.id;
+  }
+
+  closeWorker(workerId: string, connectionId: string, code: number, reason: string): void {
     const connection = this.connections.get(workerId);
-    if (!connection) {
+    if (!connection || connection.id !== connectionId) {
       return;
     }
 
@@ -174,20 +199,32 @@ export class WorkerConnectionManager {
     }
 
     await Promise.allSettled(
-      connections.map((connection) => markWorkerDisconnected(this.database, connection.worker.id)),
+      connections.map((connection) =>
+        markWorkerDisconnected(this.database, {
+          workerId: connection.worker.id,
+          connectionId: connection.id,
+        }),
+      ),
     );
   }
 
   private async establish(connection: ActiveConnection): Promise<void> {
     try {
-      const connected = await markWorkerConnected(this.database, connection.worker.id);
+      const connected = await markWorkerConnected(this.database, {
+        workerId: connection.worker.id,
+        connectionId: connection.id,
+        tokenHash: connection.worker.tokenHash,
+      });
       if (!connected) {
         this.closeSocket(connection, WORKER_CLOSE_CODES.unavailable, "worker unavailable");
         return;
       }
       if (!this.isCurrent(connection)) {
         if (!this.connections.has(connection.worker.id)) {
-          await markWorkerDisconnected(this.database, connection.worker.id);
+          await markWorkerDisconnected(this.database, {
+            workerId: connection.worker.id,
+            connectionId: connection.id,
+          });
         }
         return;
       }
@@ -212,6 +249,15 @@ export class WorkerConnectionManager {
         targetType: "worker",
         targetId: connection.worker.id,
       });
+      if (connection.replacedExisting) {
+        await recordAuditEvent(this.database, {
+          action: "worker.connection_replaced",
+          actorUserId: null,
+          organizationId: connection.worker.organizationId,
+          targetType: "worker",
+          targetId: connection.worker.id,
+        });
+      }
     } catch (error) {
       this.logger.error(
         { err: error, workerId: connection.worker.id },
@@ -250,6 +296,7 @@ export class WorkerConnectionManager {
     const now = new Date();
     const updated = await markWorkerHeartbeat(this.database, {
       workerId: connection.worker.id,
+      connectionId: connection.id,
       health: heartbeat.payload.status,
       activeExecutions: heartbeat.payload.activeExecutions,
       capabilities: heartbeat.payload.capabilities,
@@ -289,27 +336,44 @@ export class WorkerConnectionManager {
     await this.persistDisconnect(connection, "worker.disconnected");
   }
 
-  private sweepStale(): void {
-    if (this.closed) {
+  private async sweepStale(): Promise<void> {
+    if (this.closed || this.sweeping) {
       return;
     }
 
-    const now = Date.now();
-    for (const connection of this.connections.values()) {
-      if (now - connection.lastHeartbeatAt <= this.heartbeatTimeoutMs) {
-        continue;
+    this.sweeping = true;
+    try {
+      const stale = await markStaleWorkersOffline(this.database, {
+        timeoutMs: this.heartbeatTimeoutMs,
+      });
+      for (const worker of stale) {
+        const connection = this.connections.get(worker.id);
+        if (connection) {
+          this.connections.delete(worker.id);
+          this.closeSocket(connection, WORKER_CLOSE_CODES.heartbeatTimeout, "heartbeat timeout");
+        }
+        this.logger.warn({ workerId: worker.id }, "Worker heartbeat timed out");
+        await recordAuditEvent(this.database, {
+          action: "worker.heartbeat_timeout",
+          actorUserId: null,
+          organizationId: worker.organizationId,
+          targetType: "worker",
+          targetId: worker.id,
+        });
       }
-
-      this.connections.delete(connection.worker.id);
-      this.logger.warn({ workerId: connection.worker.id }, "Worker heartbeat timed out");
-      this.closeSocket(connection, WORKER_CLOSE_CODES.heartbeatTimeout, "heartbeat timeout");
-      void this.persistDisconnect(connection, "worker.heartbeat_timeout");
+    } catch (error) {
+      this.logger.error({ err: error }, "Worker stale-state reconciliation failed");
+    } finally {
+      this.sweeping = false;
     }
   }
 
   private async persistDisconnect(connection: ActiveConnection, action: string): Promise<void> {
     try {
-      const disconnected = await markWorkerDisconnected(this.database, connection.worker.id);
+      const disconnected = await markWorkerDisconnected(this.database, {
+        workerId: connection.worker.id,
+        connectionId: connection.id,
+      });
       if (!disconnected) {
         return;
       }

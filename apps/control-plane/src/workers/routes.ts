@@ -153,6 +153,7 @@ export const workerRoutes: FastifyPluginAsyncTypebox<WorkerRouteOptions> = async
     },
     async (request) => {
       const context = getAuthenticationContext(request);
+      const activeConnectionId = manager.connectionId(request.params.workerId);
       const worker = await setWorkerEnabled(database, {
         organizationId: request.params.organizationId,
         workerId: request.params.workerId,
@@ -162,9 +163,10 @@ export const workerRoutes: FastifyPluginAsyncTypebox<WorkerRouteOptions> = async
       if (!worker) {
         throw notFound("Worker not found");
       }
-      if (!request.body.enabled) {
+      if (!request.body.enabled && activeConnectionId) {
         manager.closeWorker(
           request.params.workerId,
+          activeConnectionId,
           WORKER_CLOSE_CODES.unavailable,
           "worker disabled",
         );
@@ -187,6 +189,7 @@ export const workerRoutes: FastifyPluginAsyncTypebox<WorkerRouteOptions> = async
     },
     async (request) => {
       const context = getAuthenticationContext(request);
+      const activeConnectionId = manager.connectionId(request.params.workerId);
       const rotated = await rotateWorkerCredential(database, {
         organizationId: request.params.organizationId,
         workerId: request.params.workerId,
@@ -196,11 +199,14 @@ export const workerRoutes: FastifyPluginAsyncTypebox<WorkerRouteOptions> = async
         throw notFound("Worker not found");
       }
 
-      manager.closeWorker(
-        request.params.workerId,
-        WORKER_CLOSE_CODES.credentialRotated,
-        "credential rotated",
-      );
+      if (activeConnectionId) {
+        manager.closeWorker(
+          request.params.workerId,
+          activeConnectionId,
+          WORKER_CLOSE_CODES.credentialRotated,
+          "credential rotated",
+        );
+      }
 
       return {
         worker: workerResponse(rotated.worker),

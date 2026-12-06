@@ -235,6 +235,7 @@ export const workers = pgTable(
       .references(() => organizations.id, { onDelete: "restrict" }),
     name: text("name").notNull(),
     tokenHash: text("token_hash").notNull(),
+    connectionId: uuid("connection_id"),
     status: workerStatus("status").notNull().default("pending"),
     health: workerHealth("health").notNull().default("unknown"),
     capabilities: jsonb("capabilities").$type<WorkerCapabilities>().notNull().default({}),
