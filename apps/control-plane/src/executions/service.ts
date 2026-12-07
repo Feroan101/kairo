@@ -1,9 +1,12 @@
+import { Value } from "@sinclair/typebox/value";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { getAgent } from "../agents/service.ts";
 import type { Database } from "../db/client.ts";
-import { executions } from "../db/schema.ts";
+import { executions, jobs } from "../db/schema.ts";
 import { HttpError, notFound } from "../errors.ts";
 import { getOrganizationForUser, recordAuditEvent } from "../identity/service.ts";
+import { type JobRequirements, JobRequirementsSchema } from "../jobs/requirements.ts";
+import { DEFAULT_JOB_MAX_ATTEMPTS, requestJobCancellation } from "../jobs/service.ts";
 import { assertExecutionCancellationAccess } from "./authorization.ts";
 import {
   ACTIVE_EXECUTION_STATUSES,
@@ -69,6 +72,7 @@ export interface CreateExecutionInput {
   agentId: string;
   task: string;
   correlationId?: string | null;
+  requiredCapabilities?: JobRequirements | undefined;
 }
 
 export async function createExecution(
@@ -103,30 +107,61 @@ export async function createExecution(
     throw validationError("Correlation identifier must be a UUID");
   }
 
-  const [row] = await database.db
-    .insert(executions)
-    .values({
-      organizationId: input.organizationId,
-      agentId: input.agentId,
-      requestedByUserId: input.requestedByUserId,
-      task,
-      correlationId: input.correlationId ?? null,
-      status: "queued",
-    })
-    .returning();
-  if (!row) {
-    throw new Error("Failed to create execution");
+  const requiredCapabilities = input.requiredCapabilities ?? {};
+  if (!Value.Check(JobRequirementsSchema, requiredCapabilities)) {
+    throw validationError("Invalid required capabilities");
   }
+
+  const row = await database.db.transaction(async (tx) => {
+    const [execution] = await tx
+      .insert(executions)
+      .values({
+        organizationId: input.organizationId,
+        agentId: input.agentId,
+        requestedByUserId: input.requestedByUserId,
+        task,
+        correlationId: input.correlationId ?? null,
+        status: "queued",
+      })
+      .returning();
+    if (!execution) {
+      throw new Error("Failed to create execution");
+    }
+
+    const [job] = await tx
+      .insert(jobs)
+      .values({
+        organizationId: input.organizationId,
+        executionId: execution.id,
+        agentId: input.agentId,
+        status: "queued",
+        requiredCapabilities,
+        maxAttempts: DEFAULT_JOB_MAX_ATTEMPTS,
+      })
+      .returning({ id: jobs.id });
+    if (!job) {
+      throw new Error("Failed to create execution job");
+    }
+
+    return { execution, job };
+  });
 
   await recordAuditEvent(database, {
     action: "execution.created",
     actorUserId: input.requestedByUserId,
     organizationId: input.organizationId,
     targetType: "execution",
-    targetId: row.id,
+    targetId: row.execution.id,
+  });
+  await recordAuditEvent(database, {
+    action: "job.queued",
+    actorUserId: input.requestedByUserId,
+    organizationId: input.organizationId,
+    targetType: "job",
+    targetId: row.job.id,
   });
 
-  return summarize(row);
+  return summarize(row.execution);
 }
 
 export async function listExecutions(
@@ -278,6 +313,12 @@ export async function requestExecutionCancellation(
     throw finishedError();
   }
   if (current.cancellationRequestedAt) {
+    await requestJobCancellation(database, {
+      organizationId: input.organizationId,
+      executionId: input.executionId,
+      actorUserId: input.actorUserId,
+      reason: reason ?? undefined,
+    });
     return current;
   }
 
@@ -301,6 +342,12 @@ export async function requestExecutionCancellation(
     if (!latest.cancellationRequestedAt && isTerminalExecutionStatus(latest.status)) {
       throw finishedError();
     }
+    await requestJobCancellation(database, {
+      organizationId: input.organizationId,
+      executionId: input.executionId,
+      actorUserId: input.actorUserId,
+      reason: reason ?? undefined,
+    });
     return latest;
   }
 
@@ -320,8 +367,20 @@ export async function requestExecutionCancellation(
       to: "cancelled",
       reason: reason ?? undefined,
     });
+    await requestJobCancellation(database, {
+      organizationId: input.organizationId,
+      executionId: input.executionId,
+      actorUserId: input.actorUserId,
+      reason: reason ?? undefined,
+    });
     return cancelled ?? summarize(row);
   }
 
+  await requestJobCancellation(database, {
+    organizationId: input.organizationId,
+    executionId: input.executionId,
+    actorUserId: input.actorUserId,
+    reason: reason ?? undefined,
+  });
   return summarize(row);
 }

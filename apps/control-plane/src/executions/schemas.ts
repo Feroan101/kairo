@@ -1,5 +1,6 @@
 import { Type } from "@sinclair/typebox";
 import { ErrorResponseSchema } from "../identity/schemas.ts";
+import { JobRequirementsSchema } from "../jobs/requirements.ts";
 
 const UUID_PATTERN =
   "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
@@ -28,6 +29,7 @@ export const CreateExecutionBodySchema = Type.Object(
     agentId: UuidSchema,
     task: Type.String({ minLength: 1, maxLength: 10000 }),
     correlationId: Type.Optional(UuidSchema),
+    requiredCapabilities: Type.Optional(JobRequirementsSchema),
   },
   { additionalProperties: false, description: "New agent execution request." },
 );

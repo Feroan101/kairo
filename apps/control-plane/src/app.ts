@@ -11,6 +11,7 @@ import { authRoutes } from "./identity/auth-routes.ts";
 import { createAuthenticationHook } from "./identity/authorization.ts";
 import { organizationRoutes } from "./identity/organization-routes.ts";
 import { ErrorResponseSchema } from "./identity/schemas.ts";
+import { jobRoutes } from "./jobs/routes.ts";
 import type { ProviderFetch } from "./providers/adapters.ts";
 import { providerRoutes } from "./providers/routes.ts";
 import { WorkerConnectionManager } from "./workers/manager.ts";
@@ -23,6 +24,7 @@ export interface AppOptions {
   workerHeartbeatIntervalSeconds?: number;
   workerHeartbeatTimeoutSeconds?: number;
   workerStaleCheckIntervalMs?: number;
+  jobLeaseDurationSeconds?: number;
 }
 
 export async function createApp(
@@ -54,6 +56,7 @@ export async function createApp(
     heartbeatIntervalSeconds: options.workerHeartbeatIntervalSeconds,
     heartbeatTimeoutSeconds: options.workerHeartbeatTimeoutSeconds,
     staleCheckIntervalMs: options.workerStaleCheckIntervalMs,
+    jobLeaseDurationSeconds: options.jobLeaseDurationSeconds,
     logger: app.log,
   });
   app.addHook("onClose", async () => {
@@ -70,7 +73,7 @@ export async function createApp(
         title: "Kairo Control Plane API",
         version: "0.1.0",
         description:
-          "REST API for authentication, organizations, agents, executions, provider connections, and workers.",
+          "REST API for authentication, organizations, agents, executions, jobs, provider connections, and workers.",
       },
       tags: [
         { name: "System", description: "Service discovery and health." },
@@ -78,6 +81,7 @@ export async function createApp(
         { name: "Organizations", description: "Organization and membership management." },
         { name: "Agents", description: "Agent configuration and lifecycle." },
         { name: "Executions", description: "Agent execution requests and status." },
+        { name: "Jobs", description: "Durable execution job coordination and worker leases." },
         { name: "Providers", description: "Model provider connections and discovery." },
         { name: "Workers", description: "Worker registration, credentials, and health." },
       ],
@@ -140,7 +144,7 @@ export async function createApp(
   await app.register(authRoutes, { database, serverConfig });
   await app.register(organizationRoutes, { database });
   await app.register(agentRoutes, { database });
-  await app.register(executionRoutes, { database });
+  await app.register(executionRoutes, { database, manager: workerManager });
   await app.register(providerRoutes, {
     database,
     encryptionKey: serverConfig.providerEncryptionKey,
@@ -148,6 +152,7 @@ export async function createApp(
     fetchImpl: options.providerFetch,
   });
   await app.register(workerRoutes, { database, manager: workerManager });
+  await app.register(jobRoutes, { database });
 
   return app;
 }

@@ -12,6 +12,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import type { JobRequirements } from "../jobs/requirements.ts";
 import {
   DEFAULT_MODEL_CAPABILITIES,
   type ModelCapabilities,
@@ -28,6 +29,15 @@ export const executionStatus = pgEnum("execution_status", [
   "starting",
   "running",
   "recovering",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export const jobStatus = pgEnum("job_status", [
+  "queued",
+  "claimed",
+  "accepted",
+  "running",
   "completed",
   "failed",
   "cancelled",
@@ -222,6 +232,82 @@ export const executions = pgTable(
     check(
       "executions_finished_after_created",
       sql`${table.finishedAt} is null or ${table.finishedAt} >= ${table.createdAt}`,
+    ),
+  ],
+);
+
+export const jobs = pgTable(
+  "jobs",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    executionId: uuid("execution_id")
+      .notNull()
+      .references(() => executions.id, { onDelete: "restrict" }),
+    agentId: uuid("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "restrict" }),
+    status: jobStatus("status").notNull().default("queued"),
+    requiredCapabilities: jsonb("required_capabilities")
+      .$type<JobRequirements>()
+      .notNull()
+      .default({}),
+    workerId: uuid("worker_id").references(() => workers.id, { onDelete: "restrict" }),
+    leaseId: uuid("lease_id"),
+    attempt: integer("attempt").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(3),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    lastLeaseRenewedAt: timestamp("last_lease_renewed_at", { withTimezone: true }),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    cancellationRequestedAt: timestamp("cancellation_requested_at", { withTimezone: true }),
+    cancellationReason: text("cancellation_reason"),
+    failureCode: text("failure_code"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("jobs_execution_unique").on(table.executionId),
+    index("jobs_organization_status_created_idx").on(
+      table.organizationId,
+      table.status,
+      table.createdAt,
+    ),
+    index("jobs_worker_status_idx").on(table.workerId, table.status),
+    index("jobs_lease_expires_at_idx").on(table.leaseExpiresAt),
+    check("jobs_attempt_non_negative", sql`${table.attempt} >= 0`),
+    check("jobs_max_attempts_positive", sql`${table.maxAttempts} > 0`),
+    check("jobs_attempt_within_limit", sql`${table.attempt} <= ${table.maxAttempts}`),
+    check(
+      "jobs_failure_code_format",
+      sql`${table.failureCode} is null or ${table.failureCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      "jobs_cancellation_reason_not_empty",
+      sql`${table.cancellationReason} is null or length(btrim(${table.cancellationReason})) > 0`,
+    ),
+    check(
+      "jobs_active_lease_present",
+      sql`${table.status} not in ('claimed', 'accepted', 'running') or (${table.workerId} is not null and ${table.leaseId} is not null and ${table.leaseExpiresAt} is not null)`,
+    ),
+    check(
+      "jobs_queued_has_no_lease",
+      sql`${table.status} <> 'queued' or (${table.workerId} is null and ${table.leaseId} is null and ${table.leaseExpiresAt} is null)`,
+    ),
+    check(
+      "jobs_lease_expiry_after_claim",
+      sql`${table.leaseExpiresAt} is null or ${table.claimedAt} is null or ${table.leaseExpiresAt} >= ${table.claimedAt}`,
+    ),
+    check(
+      "jobs_requirements_no_secrets",
+      sql`not (${table.requiredCapabilities} ?| array['apiKey', 'api_key', 'credentials', 'credential', 'secret', 'password', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'authorization', 'token'])`,
     ),
   ],
 );
