@@ -90,6 +90,7 @@ describe("API foundation", () => {
         "Organizations",
         "Agents",
         "Executions",
+        "Jobs",
         "Providers",
         "Workers",
       ]),

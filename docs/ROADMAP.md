@@ -215,7 +215,7 @@ Additional provider adapters follow the same interface.
 - Worker capabilities and status.
 - Worker authentication and authorization.
 
-#### 6.2 Job coordination
+#### 6.2 Job coordination (complete)
 
 - Durable job records in PostgreSQL.
 - Job claiming and leases.

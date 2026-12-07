@@ -115,6 +115,7 @@ describe("PostgreSQL database foundation", () => {
       "agents",
       "audit_events",
       "executions",
+      "jobs",
       "organization_memberships",
       "organizations",
       "provider_connections",

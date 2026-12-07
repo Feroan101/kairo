@@ -3,6 +3,8 @@ import type { Database } from "../db/client.ts";
 import { notFound } from "../errors.ts";
 import { createOrganizationRoleHook, getAuthenticationContext } from "../identity/authorization.ts";
 import { OrganizationIdParamsSchema } from "../identity/schemas.ts";
+import { getJobForExecution } from "../jobs/service.ts";
+import type { WorkerConnectionManager } from "../workers/manager.ts";
 import {
   CancelExecutionBodySchema,
   CreateExecutionBodySchema,
@@ -21,6 +23,7 @@ import {
 
 export interface ExecutionRouteOptions {
   database: Database;
+  manager: WorkerConnectionManager;
 }
 
 function executionResponse(execution: ExecutionSummary) {
@@ -38,7 +41,7 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
   app,
   options,
 ) => {
-  const { database } = options;
+  const { database, manager } = options;
 
   app.post(
     "/v1/organizations/:organizationId/executions",
@@ -69,7 +72,12 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
         agentId: request.body.agentId,
         task: request.body.task,
         correlationId: request.body.correlationId,
+        requiredCapabilities: request.body.requiredCapabilities,
       });
+      const job = await getJobForExecution(database, request.params.organizationId, execution.id);
+      if (job) {
+        manager.broadcastJobAvailable(job);
+      }
       return reply.code(201).send(executionResponse(execution));
     },
   );
@@ -163,6 +171,10 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
       if (!execution) {
         throw notFound("Execution not found");
       }
+      await manager.notifyExecutionCancellation(
+        request.params.organizationId,
+        request.params.executionId,
+      );
       return executionResponse(execution);
     },
   );

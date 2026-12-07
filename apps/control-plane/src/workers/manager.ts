@@ -2,7 +2,19 @@ import { randomUUID } from "node:crypto";
 import { Value } from "@sinclair/typebox/value";
 import type { RawData, WebSocket } from "ws";
 import type { Database } from "../db/client.ts";
+import { HttpError } from "../errors.ts";
 import { recordAuditEvent } from "../identity/service.ts";
+import {
+  claimJob,
+  expireJobLeases,
+  getJobForExecution,
+  type JobAssignment,
+  type JobSummary,
+  listActiveJobsForWorker,
+  listAvailableJobsForWorker,
+  renewJobLease,
+  reportJobStatus,
+} from "../jobs/service.ts";
 import type { WorkerIdentity } from "./authentication.ts";
 import {
   WORKER_CLOSE_CODES,
@@ -13,6 +25,14 @@ import {
   WORKER_STALE_CHECK_INTERVAL_MS,
   type WorkerHeartbeatMessage,
   WorkerHeartbeatMessageSchema,
+  WorkerJobAcceptedMessageSchema,
+  type WorkerJobAssignment,
+  WorkerJobCancelledMessageSchema,
+  WorkerJobClaimMessageSchema,
+  WorkerJobCompletedMessageSchema,
+  WorkerJobFailedMessageSchema,
+  WorkerJobRenewMessageSchema,
+  WorkerJobRunningMessageSchema,
   type WorkerServerMessage,
 } from "./protocol.ts";
 import {
@@ -41,6 +61,7 @@ export interface WorkerConnectionManagerOptions {
   heartbeatIntervalSeconds?: number;
   heartbeatTimeoutSeconds?: number;
   staleCheckIntervalMs?: number;
+  jobLeaseDurationSeconds?: number;
   logger?: WorkerLogger;
 }
 
@@ -66,6 +87,29 @@ function serverMessage<T extends WorkerServerMessage["type"]>(
   } as WorkerServerMessage;
 }
 
+function assignmentPayload(assignment: JobAssignment): WorkerJobAssignment {
+  const job = assignment.job;
+  if (!job.leaseId || !job.leaseExpiresAt) {
+    throw new Error("Active job assignments require a lease");
+  }
+  return {
+    jobId: job.id,
+    organizationId: job.organizationId,
+    executionId: job.executionId,
+    agentId: job.agentId,
+    task: assignment.task,
+    correlationId: assignment.correlationId,
+    status: job.status,
+    leaseId: job.leaseId,
+    leaseExpiresAt: job.leaseExpiresAt.toISOString(),
+    attempt: job.attempt,
+    maxAttempts: job.maxAttempts,
+    requiredCapabilities: job.requiredCapabilities,
+    cancellationRequestedAt: job.cancellationRequestedAt?.toISOString() ?? null,
+    cancellationReason: job.cancellationReason,
+  };
+}
+
 function decodeMessage(data: RawData): string | undefined {
   const value: unknown = data;
   if (typeof value === "string") {
@@ -87,6 +131,7 @@ export class WorkerConnectionManager {
   private readonly connections = new Map<string, ActiveConnection>();
   private readonly heartbeatIntervalSeconds: number;
   private readonly heartbeatTimeoutMs: number;
+  private readonly jobLeaseDurationSeconds: number | undefined;
   private readonly logger: WorkerLogger;
   private readonly timer: NodeJS.Timeout;
   private closed = false;
@@ -104,6 +149,7 @@ export class WorkerConnectionManager {
     this.heartbeatTimeoutMs =
       Math.max(1, Math.floor(options.heartbeatTimeoutSeconds ?? WORKER_HEARTBEAT_TIMEOUT_SECONDS)) *
       1000;
+    this.jobLeaseDurationSeconds = options.jobLeaseDurationSeconds;
     this.logger = options.logger ?? noopLogger;
 
     const staleCheckIntervalMs = Math.max(
@@ -242,6 +288,7 @@ export class WorkerConnectionManager {
       );
 
       this.logger.info({ workerId: connection.worker.id }, "Worker connected");
+      await this.restoreWorkerJobs(connection);
       await recordAuditEvent(this.database, {
         action: "worker.connected",
         actorUserId: null,
@@ -287,6 +334,56 @@ export class WorkerConnectionManager {
       return;
     }
 
+    const type =
+      typeof parsed === "object" && parsed !== null && "type" in parsed
+        ? (parsed as { type?: unknown }).type
+        : undefined;
+
+    try {
+      if (type === WORKER_MESSAGE_TYPES.heartbeat) {
+        await this.handleHeartbeat(connection, parsed);
+        return;
+      }
+      if (type === WORKER_MESSAGE_TYPES.jobClaim) {
+        await this.handleJobClaim(connection, parsed);
+        return;
+      }
+      if (type === WORKER_MESSAGE_TYPES.jobRenew) {
+        await this.handleJobRenew(connection, parsed);
+        return;
+      }
+      if (type === WORKER_MESSAGE_TYPES.jobAccepted) {
+        await this.handleJobStatus(connection, parsed, "accepted");
+        return;
+      }
+      if (type === WORKER_MESSAGE_TYPES.jobRunning) {
+        await this.handleJobStatus(connection, parsed, "running");
+        return;
+      }
+      if (type === WORKER_MESSAGE_TYPES.jobCompleted) {
+        await this.handleJobStatus(connection, parsed, "completed");
+        return;
+      }
+      if (type === WORKER_MESSAGE_TYPES.jobFailed) {
+        await this.handleJobFailed(connection, parsed);
+        return;
+      }
+      if (type === WORKER_MESSAGE_TYPES.jobCancelled) {
+        await this.handleJobCancelled(connection, parsed);
+        return;
+      }
+    } catch (error) {
+      if (error instanceof HttpError) {
+        this.sendError(connection, error.code, error.message);
+        return;
+      }
+      throw error;
+    }
+
+    this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
+  }
+
+  private async handleHeartbeat(connection: ActiveConnection, parsed: unknown): Promise<void> {
     if (!Value.Check(WorkerHeartbeatMessageSchema, parsed)) {
       this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
       return;
@@ -326,6 +423,235 @@ export class WorkerConnectionManager {
     );
   }
 
+  private async handleJobClaim(connection: ActiveConnection, parsed: unknown): Promise<void> {
+    if (!Value.Check(WorkerJobClaimMessageSchema, parsed)) {
+      this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
+      return;
+    }
+
+    const message = parsed as unknown as { payload: { jobId?: string } };
+    const assignment = await claimJob(this.database, {
+      organizationId: connection.worker.organizationId,
+      workerId: connection.worker.id,
+      connectionId: connection.id,
+      jobId: message.payload.jobId,
+      leaseDurationSeconds: this.jobLeaseDurationSeconds,
+    });
+    if (!assignment) {
+      this.sendError(connection, "NO_JOB_AVAILABLE", "No eligible job is available");
+      return;
+    }
+
+    this.send(
+      connection,
+      serverMessage(WORKER_MESSAGE_TYPES.jobClaimed, assignmentPayload(assignment)),
+    );
+  }
+
+  private async handleJobRenew(connection: ActiveConnection, parsed: unknown): Promise<void> {
+    if (!Value.Check(WorkerJobRenewMessageSchema, parsed)) {
+      this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
+      return;
+    }
+
+    const message = parsed as unknown as { payload: { jobId: string; leaseId: string } };
+    const job = await renewJobLease(this.database, {
+      organizationId: connection.worker.organizationId,
+      workerId: connection.worker.id,
+      connectionId: connection.id,
+      jobId: message.payload.jobId,
+      leaseId: message.payload.leaseId,
+      leaseDurationSeconds: this.jobLeaseDurationSeconds,
+    });
+    this.send(
+      connection,
+      serverMessage(WORKER_MESSAGE_TYPES.jobRenewed, {
+        jobId: job.id,
+        leaseId: job.leaseId ?? message.payload.leaseId,
+        leaseExpiresAt: job.leaseExpiresAt?.toISOString() ?? new Date().toISOString(),
+        serverTime: new Date().toISOString(),
+      }),
+    );
+  }
+
+  private async handleJobStatus(
+    connection: ActiveConnection,
+    parsed: unknown,
+    to: "accepted" | "running" | "completed",
+  ): Promise<void> {
+    const schema =
+      to === "accepted"
+        ? WorkerJobAcceptedMessageSchema
+        : to === "running"
+          ? WorkerJobRunningMessageSchema
+          : WorkerJobCompletedMessageSchema;
+    if (!Value.Check(schema, parsed)) {
+      this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
+      return;
+    }
+
+    const message = parsed as unknown as { payload: { jobId: string; leaseId: string } };
+    const result = await reportJobStatus(this.database, {
+      organizationId: connection.worker.organizationId,
+      workerId: connection.worker.id,
+      connectionId: connection.id,
+      jobId: message.payload.jobId,
+      leaseId: message.payload.leaseId,
+      to,
+    });
+    this.sendJobUpdated(connection, result.job);
+  }
+
+  private async handleJobFailed(connection: ActiveConnection, parsed: unknown): Promise<void> {
+    if (!Value.Check(WorkerJobFailedMessageSchema, parsed)) {
+      this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
+      return;
+    }
+
+    const message = parsed as unknown as {
+      payload: { jobId: string; leaseId: string; failureCode: string; retryable?: boolean };
+    };
+    const result = await reportJobStatus(this.database, {
+      organizationId: connection.worker.organizationId,
+      workerId: connection.worker.id,
+      connectionId: connection.id,
+      jobId: message.payload.jobId,
+      leaseId: message.payload.leaseId,
+      to: "failed",
+      failureCode: message.payload.failureCode,
+      retryable: message.payload.retryable,
+    });
+    this.sendJobUpdated(connection, result.job);
+    if (result.retried) {
+      this.broadcastJobAvailable(result.job);
+    }
+  }
+
+  private async handleJobCancelled(connection: ActiveConnection, parsed: unknown): Promise<void> {
+    if (!Value.Check(WorkerJobCancelledMessageSchema, parsed)) {
+      this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
+      return;
+    }
+
+    const message = parsed as unknown as {
+      payload: { jobId: string; leaseId: string; reason?: string };
+    };
+    const result = await reportJobStatus(this.database, {
+      organizationId: connection.worker.organizationId,
+      workerId: connection.worker.id,
+      connectionId: connection.id,
+      jobId: message.payload.jobId,
+      leaseId: message.payload.leaseId,
+      to: "cancelled",
+      reason: message.payload.reason,
+    });
+    this.sendJobUpdated(connection, result.job);
+  }
+
+  private sendJobUpdated(connection: ActiveConnection, job: JobSummary): void {
+    this.send(
+      connection,
+      serverMessage(WORKER_MESSAGE_TYPES.jobUpdated, {
+        jobId: job.id,
+        status: job.status,
+        leaseId: job.leaseId ?? "",
+        attempt: job.attempt,
+        updatedAt: job.updatedAt.toISOString(),
+        finishedAt: job.finishedAt?.toISOString() ?? null,
+        failureCode: job.failureCode,
+        cancellationRequestedAt: job.cancellationRequestedAt?.toISOString() ?? null,
+      }),
+    );
+  }
+
+  private async restoreWorkerJobs(connection: ActiveConnection): Promise<void> {
+    try {
+      const assignments = await listActiveJobsForWorker(this.database, {
+        workerId: connection.worker.id,
+        organizationId: connection.worker.organizationId,
+      });
+      for (const assignment of assignments) {
+        this.send(
+          connection,
+          serverMessage(WORKER_MESSAGE_TYPES.jobAssigned, assignmentPayload(assignment)),
+        );
+        if (assignment.job.cancellationRequestedAt && assignment.job.leaseId) {
+          this.send(
+            connection,
+            serverMessage(WORKER_MESSAGE_TYPES.jobCancel, {
+              jobId: assignment.job.id,
+              leaseId: assignment.job.leaseId,
+              reason: assignment.job.cancellationReason,
+              requestedAt: assignment.job.cancellationRequestedAt.toISOString(),
+            }),
+          );
+        }
+      }
+
+      const available = await listAvailableJobsForWorker(this.database, {
+        organizationId: connection.worker.organizationId,
+        workerId: connection.worker.id,
+      });
+      for (const job of available) {
+        this.sendJobAvailable(connection, job);
+      }
+    } catch (error) {
+      this.logger.error(
+        { err: error, workerId: connection.worker.id },
+        "Failed to restore worker jobs",
+      );
+    }
+  }
+
+  broadcastJobAvailable(job: JobSummary): void {
+    if (job.status !== "queued") {
+      return;
+    }
+    for (const connection of this.connections.values()) {
+      if (connection.worker.organizationId === job.organizationId) {
+        this.sendJobAvailable(connection, job);
+      }
+    }
+  }
+
+  private sendJobAvailable(connection: ActiveConnection, job: JobSummary): void {
+    this.send(
+      connection,
+      serverMessage(WORKER_MESSAGE_TYPES.jobAvailable, {
+        jobId: job.id,
+        organizationId: job.organizationId,
+        executionId: job.executionId,
+        agentId: job.agentId,
+        requiredCapabilities: job.requiredCapabilities,
+        createdAt: job.createdAt.toISOString(),
+      }),
+    );
+  }
+
+  async notifyExecutionCancellation(organizationId: string, executionId: string): Promise<void> {
+    const job = await getJobForExecution(this.database, organizationId, executionId);
+    if (!job?.cancellationRequestedAt || !job.leaseId || !job.workerId) {
+      return;
+    }
+    const connection = this.connections.get(job.workerId);
+    if (!connection) {
+      return;
+    }
+    this.send(
+      connection,
+      serverMessage(WORKER_MESSAGE_TYPES.jobCancel, {
+        jobId: job.id,
+        leaseId: job.leaseId,
+        reason: job.cancellationReason,
+        requestedAt: job.cancellationRequestedAt.toISOString(),
+      }),
+    );
+  }
+
+  private sendError(connection: ActiveConnection, code: string, message: string): void {
+    this.send(connection, serverMessage(WORKER_MESSAGE_TYPES.error, { code, message }));
+  }
+
   private async handleClose(connection: ActiveConnection): Promise<void> {
     if (!this.isCurrent(connection)) {
       return;
@@ -360,6 +686,17 @@ export class WorkerConnectionManager {
           targetType: "worker",
           targetId: worker.id,
         });
+      }
+
+      const expired = await expireJobLeases(this.database);
+      for (const result of expired) {
+        this.logger.warn(
+          { jobId: result.job.id, workerId: result.previousWorkerId, outcome: result.outcome },
+          "Job lease expired",
+        );
+        if (result.outcome === "requeued") {
+          this.broadcastJobAvailable(result.job);
+        }
       }
     } catch (error) {
       this.logger.error({ err: error }, "Worker stale-state reconciliation failed");

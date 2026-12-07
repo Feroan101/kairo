@@ -1,4 +1,5 @@
 import { type Static, Type } from "@sinclair/typebox";
+import type { JobRequirements } from "../jobs/requirements.ts";
 
 export const WORKER_SCHEMA_VERSION = "1.0.0";
 export const WORKER_HEARTBEAT_INTERVAL_SECONDS = 15;
@@ -60,6 +61,195 @@ export const WorkerHeartbeatMessageSchema = Type.Object(
 
 export type WorkerHeartbeatMessage = Static<typeof WorkerHeartbeatMessageSchema>;
 
+const WorkerJobClaimPayloadSchema = Type.Object(
+  {
+    jobId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
+  },
+  { additionalProperties: false, description: "Optional specific job to claim." },
+);
+
+const WorkerJobLeasePayloadSchema = Type.Object(
+  {
+    jobId: Type.String({ pattern: UUID_PATTERN }),
+    leaseId: Type.String({ pattern: UUID_PATTERN }),
+  },
+  { additionalProperties: false, description: "Job and lease ownership." },
+);
+
+const WorkerJobFailedPayloadSchema = Type.Object(
+  {
+    jobId: Type.String({ pattern: UUID_PATTERN }),
+    leaseId: Type.String({ pattern: UUID_PATTERN }),
+    failureCode: Type.String({ pattern: "^[A-Z][A-Z0-9_]{0,63}$" }),
+    reason: Type.Optional(Type.String({ maxLength: 500 })),
+    retryable: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false, description: "Job failure report." },
+);
+
+const WorkerJobCancelledPayloadSchema = Type.Object(
+  {
+    jobId: Type.String({ pattern: UUID_PATTERN }),
+    leaseId: Type.String({ pattern: UUID_PATTERN }),
+    reason: Type.Optional(Type.String({ maxLength: 500 })),
+  },
+  { additionalProperties: false, description: "Job cancellation report." },
+);
+
+function workerJobMessageSchema<TType extends string>(
+  type: TType,
+  payload: ReturnType<typeof Type.Object>,
+) {
+  return Type.Object(
+    {
+      messageId: Type.String({ pattern: UUID_PATTERN }),
+      type: Type.Literal(type),
+      schemaVersion: Type.Literal(WORKER_SCHEMA_VERSION),
+      createdAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+      payload,
+    },
+    { additionalProperties: false },
+  );
+}
+
+export const WorkerJobClaimMessageSchema = workerJobMessageSchema(
+  "worker.job.claim",
+  WorkerJobClaimPayloadSchema,
+);
+export const WorkerJobRenewMessageSchema = workerJobMessageSchema(
+  "worker.job.renew",
+  WorkerJobLeasePayloadSchema,
+);
+export const WorkerJobAcceptedMessageSchema = workerJobMessageSchema(
+  "worker.job.accepted",
+  WorkerJobLeasePayloadSchema,
+);
+export const WorkerJobRunningMessageSchema = workerJobMessageSchema(
+  "worker.job.running",
+  WorkerJobLeasePayloadSchema,
+);
+export const WorkerJobCompletedMessageSchema = workerJobMessageSchema(
+  "worker.job.completed",
+  WorkerJobLeasePayloadSchema,
+);
+export const WorkerJobFailedMessageSchema = workerJobMessageSchema(
+  "worker.job.failed",
+  WorkerJobFailedPayloadSchema,
+);
+export const WorkerJobCancelledMessageSchema = workerJobMessageSchema(
+  "worker.job.cancelled",
+  WorkerJobCancelledPayloadSchema,
+);
+
+export type WorkerJobClaimMessage = Static<typeof WorkerJobClaimMessageSchema>;
+export type WorkerJobRenewMessage = Static<typeof WorkerJobRenewMessageSchema>;
+export type WorkerJobAcceptedMessage = Static<typeof WorkerJobAcceptedMessageSchema>;
+export type WorkerJobRunningMessage = Static<typeof WorkerJobRunningMessageSchema>;
+export type WorkerJobCompletedMessage = Static<typeof WorkerJobCompletedMessageSchema>;
+export type WorkerJobFailedMessage = Static<typeof WorkerJobFailedMessageSchema>;
+export type WorkerJobCancelledMessage = Static<typeof WorkerJobCancelledMessageSchema>;
+
+export type WorkerInboundMessage =
+  | WorkerHeartbeatMessage
+  | WorkerJobClaimMessage
+  | WorkerJobRenewMessage
+  | WorkerJobAcceptedMessage
+  | WorkerJobRunningMessage
+  | WorkerJobCompletedMessage
+  | WorkerJobFailedMessage
+  | WorkerJobCancelledMessage;
+
+export interface WorkerJobAssignment {
+  jobId: string;
+  organizationId: string;
+  executionId: string;
+  agentId: string;
+  task: string;
+  correlationId: string | null;
+  status: string;
+  leaseId: string;
+  leaseExpiresAt: string;
+  attempt: number;
+  maxAttempts: number;
+  requiredCapabilities: JobRequirements;
+  cancellationRequestedAt: string | null;
+  cancellationReason: string | null;
+}
+
+export interface WorkerJobAvailableMessage {
+  messageId: string;
+  type: "worker.job.available";
+  schemaVersion: typeof WORKER_SCHEMA_VERSION;
+  createdAt: string;
+  payload: {
+    jobId: string;
+    organizationId: string;
+    executionId: string;
+    agentId: string;
+    requiredCapabilities: JobRequirements;
+    createdAt: string;
+  };
+}
+
+export interface WorkerJobAssignedMessage {
+  messageId: string;
+  type: "worker.job.assigned";
+  schemaVersion: typeof WORKER_SCHEMA_VERSION;
+  createdAt: string;
+  payload: WorkerJobAssignment;
+}
+
+export interface WorkerJobClaimedMessage {
+  messageId: string;
+  type: "worker.job.claimed";
+  schemaVersion: typeof WORKER_SCHEMA_VERSION;
+  createdAt: string;
+  payload: WorkerJobAssignment;
+}
+
+export interface WorkerJobRenewedMessage {
+  messageId: string;
+  type: "worker.job.renewed";
+  schemaVersion: typeof WORKER_SCHEMA_VERSION;
+  createdAt: string;
+  payload: {
+    jobId: string;
+    leaseId: string;
+    leaseExpiresAt: string;
+    serverTime: string;
+  };
+}
+
+export interface WorkerJobUpdatedMessage {
+  messageId: string;
+  type: "worker.job.updated";
+  schemaVersion: typeof WORKER_SCHEMA_VERSION;
+  createdAt: string;
+  payload: {
+    jobId: string;
+    status: string;
+    leaseId: string;
+    attempt: number;
+    updatedAt: string;
+    finishedAt: string | null;
+    failureCode: string | null;
+    cancellationRequestedAt: string | null;
+  };
+}
+
+export interface WorkerJobCancelMessage {
+  messageId: string;
+  type: "worker.job.cancel";
+  schemaVersion: typeof WORKER_SCHEMA_VERSION;
+  createdAt: string;
+  payload: {
+    jobId: string;
+    leaseId: string;
+    reason: string | null;
+    requestedAt: string;
+  };
+}
+
 export interface WorkerRegisteredMessage {
   messageId: string;
   type: "worker.registered";
@@ -101,7 +291,13 @@ export interface WorkerErrorMessage {
 export type WorkerServerMessage =
   | WorkerRegisteredMessage
   | WorkerHeartbeatAckMessage
-  | WorkerErrorMessage;
+  | WorkerErrorMessage
+  | WorkerJobAvailableMessage
+  | WorkerJobAssignedMessage
+  | WorkerJobClaimedMessage
+  | WorkerJobRenewedMessage
+  | WorkerJobUpdatedMessage
+  | WorkerJobCancelMessage;
 
 export const WORKER_CLOSE_CODES = {
   invalidMessage: 4400,
@@ -118,4 +314,17 @@ export const WORKER_MESSAGE_TYPES = {
   registered: "worker.registered",
   heartbeatAck: "worker.heartbeat.ack",
   error: "worker.error",
+  jobClaim: "worker.job.claim",
+  jobRenew: "worker.job.renew",
+  jobAccepted: "worker.job.accepted",
+  jobRunning: "worker.job.running",
+  jobCompleted: "worker.job.completed",
+  jobFailed: "worker.job.failed",
+  jobCancelled: "worker.job.cancelled",
+  jobAvailable: "worker.job.available",
+  jobAssigned: "worker.job.assigned",
+  jobClaimed: "worker.job.claimed",
+  jobRenewed: "worker.job.renewed",
+  jobUpdated: "worker.job.updated",
+  jobCancel: "worker.job.cancel",
 } as const;

@@ -43,6 +43,13 @@ Execution management routes:
 | `GET` | `/v1/organizations/:organizationId/executions/:executionId` | organization member |
 | `POST` | `/v1/organizations/:organizationId/executions/:executionId/cancel` | execution requester or organization admin |
 
+Job coordination routes:
+
+| Method | Path | Access |
+| --- | --- | --- |
+| `GET` | `/v1/organizations/:organizationId/jobs` | organization member |
+| `GET` | `/v1/organizations/:organizationId/jobs/:jobId` | organization member |
+
 Provider management routes:
 
 | Method | Path | Access |
@@ -81,21 +88,31 @@ Connection identifiers are persisted on the worker row. Connection, heartbeat, a
 
 Disabling or rotating a worker clears its persisted connection identifier, so any control-plane instance rejects the old connection on its next heartbeat. Only the instance holding the socket closes it immediately; fully live multi-instance socket termination would require a shared coordination signal, which is intentionally not part of this milestone.
 
+## Job coordination
+
+Each execution creates one durable job in PostgreSQL. Jobs move through `queued`, `claimed`, `accepted`, `running`, `completed`, `failed`, or `cancelled`; transitions are validated in `src/jobs/lifecycle.ts`. A job records the execution, agent, required capabilities, assigned worker, lease identifier and expiry, attempt count, lifecycle timestamps, cancellation metadata, and failure code. A unique execution identifier prevents duplicate jobs for one execution.
+
+Workers receive `worker.job.available` notifications for queued jobs in their organization. A worker claims work with `worker.job.claim` and receives `worker.job.claimed` containing the task, attempt limits, required capabilities, and lease. Claims lock the worker row and select an eligible job with `FOR UPDATE SKIP LOCKED`, so concurrent workers cannot claim the same job. Eligibility checks organization scope, online connection, worker capabilities, required runtime and labels, and `maxConcurrentExecutions`.
+
+Active jobs have time-limited leases. Workers renew with `worker.job.renew`, acknowledge progress with `worker.job.accepted`, `worker.job.running`, `worker.job.completed`, `worker.job.failed`, or `worker.job.cancelled`, and receive `worker.job.renewed`, `worker.job.updated`, or `worker.error`. Only the owning worker and current connection identifier can renew or update a lease. Expired leases are reconciled by the stale-state sweeper: jobs are retried while attempts remain, failed with `LEASE_EXPIRED` when attempts are exhausted, or cancelled when cancellation was requested. Failed jobs marked `retryable` by the worker are requeued until `maxAttempts` is reached.
+
+When a worker connects or reconnects, active assignments, queued-work notifications, and any pending cancellation requests are restored from PostgreSQL. Dispatch notifications are delivered to workers connected to that control-plane instance; durable jobs remain claimable after reconnection. Cancellation marks a queued job terminal immediately; for an active job the control plane records the request and sends `worker.job.cancel` to the assigned connection. WebSocket delivery is not durable job state. Audit events record job creation, claims, lease renewals, status transitions, retries, expirations, and cancellations.
+
 ## Database foundation
 
 The database layer lives in `src/db`:
 
-- `schema.ts` — Drizzle tables, enums, indexes, and constraints for users, sessions, audit events, organizations, memberships, agents, executions, workers, provider connections, and discovered provider models.
+- `schema.ts` — Drizzle tables, enums, indexes, and constraints for users, sessions, audit events, organizations, memberships, agents, executions, jobs, workers, provider connections, and discovered provider models.
 - `config.ts` — database environment variable validation using TypeBox.
 - `client.ts` — reusable, closable Drizzle/postgres.js connection factory and connection check.
 
-The HTTP layer lives in `src/app.ts`, `src/server.ts`, `src/errors.ts`, `src/identity/`, `src/agents/`, `src/executions/`, and `src/providers/`. Fastify plugins, TypeBox schemas, and generated OpenAPI keep request validation, error responses, and organization boundaries in one module.
+The HTTP layer lives in `src/app.ts`, `src/server.ts`, `src/errors.ts`, `src/identity/`, `src/agents/`, `src/executions/`, `src/jobs/`, and `src/providers/`. Fastify plugins, TypeBox schemas, and generated OpenAPI keep request validation, error responses, and organization boundaries in one module.
 
 Agent configurations store provider and model identifiers, an optional organization-scoped provider connection identifier, harness version, model settings, tool permissions, granted permissions, execution policies, and memory scope. Credentials are never part of agent configuration; secret-shaped keys are rejected by API validation and the PostgreSQL configuration constraint. `DELETE` archives an agent instead of removing its durable identity.
 
 Provider connections store organization-scoped configuration for Claude (`anthropic`), Gemini, Ollama, and OpenAI. Credentials are encrypted with AES-256-GCM using `PROVIDER_ENCRYPTION_KEY`, which is kept in deployment configuration rather than PostgreSQL. Connection responses never include credentials or ciphertext; rotation and endpoint/settings changes clear validation state, invalidate discovered models, and record audit events. All providers use their default endpoints unless a custom endpoint is listed in `PROVIDER_BASE_URL_ALLOWLIST`; credential-backed providers never send credentials to an untrusted endpoint, redirects are rejected, and Ollama endpoints never receive credentials. Connectivity validation and model discovery use minimal provider HTTP endpoints, cap response size, apply a per-user/per-organization rate limit to provider mutations and outbound requests, and return fixed, redacted error codes. Discovered models are cached with the same default capabilities used by the native harness adapters (streaming and tool calls enabled, structured output disabled), and agent model selection is validated against the active connection, discovered model, and required capabilities.
 
-Executions reference an agent and store only the task, requester, correlation identifier, lifecycle timestamps, failure code, and cancellation metadata. Status transitions are validated in `src/executions/lifecycle.ts` and recorded as audit events; cancellation requests are recorded by the control plane and do not terminate runtime work until worker integration exists. The `recovering` state is represented for the documented recovery lifecycle but is not driven by this milestone.
+Executions reference an agent and store only the task, requester, correlation identifier, lifecycle timestamps, failure code, and cancellation metadata. Status transitions are validated in `src/executions/lifecycle.ts` and recorded as audit events. Execution creation transactionally creates the corresponding durable job. Job claims, running reports, completions, failures, and cancellations synchronize the execution status. When a running job loses its lease, the execution enters `recovering` before the job is retried; if cancellation was requested, the execution is cancelled. Cancellation requests for queued work terminate the execution immediately, while active work receives a cancellation request that is delivered to the assigned worker.
 
 `DATABASE_SCHEMA` is optional. When set, the connection uses it as the first entry in PostgreSQL's `search_path`.
 
@@ -129,4 +146,4 @@ pnpm db:studio
 TEST_DATABASE_URL=postgresql://kairo:change-me@localhost:5432/kairo pnpm test
 ```
 
-The integration tests use real PostgreSQL. They verify connectivity, migration-created tables, foreign keys, membership uniqueness, agent/organization relationships, safe deletion behavior, basic CRUD, authentication, session revocation, organization isolation, role enforcement, and audit recording. `test/identity-units.test.ts` covers password hashing, token generation, role ranking, and server configuration without a database. No SQLite substitute is used.
+The integration tests use real PostgreSQL. They verify connectivity, migration-created tables, foreign keys, membership uniqueness, agent/organization relationships, safe deletion behavior, basic CRUD, authentication, session revocation, organization isolation, role enforcement, audit recording, durable job creation, concurrent claims, capability and capacity eligibility, lease renewal and expiry, retries, cancellation, reconnect recovery, and job WebSocket coordination. `test/identity-units.test.ts` covers password hashing, token generation, role ranking, and server configuration without a database. No SQLite substitute is used.
