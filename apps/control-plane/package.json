@@ -13,6 +13,7 @@
     "db:studio": "drizzle-kit studio"
   },
   "dependencies": {
+    "@kairo/contracts": "workspace:*",
     "@fastify/swagger": "9.9.5",
     "@fastify/type-provider-typebox": "5.2.0",
     "@fastify/websocket": "11.3.8",

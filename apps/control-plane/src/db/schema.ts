@@ -1,3 +1,4 @@
+import type { WorkerCapabilities } from "@kairo/contracts";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -19,7 +20,6 @@ import {
   PROVIDER_TYPES,
   type ProviderConnectionSettings,
 } from "../providers/settings.ts";
-import type { WorkerCapabilities } from "../workers/protocol.ts";
 import type { AgentConfiguration } from "./agent-configuration.ts";
 
 export const organizationRole = pgEnum("organization_role", ["owner", "admin", "member"]);

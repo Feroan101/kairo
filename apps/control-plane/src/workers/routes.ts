@@ -1,11 +1,11 @@
 import type { FastifyPluginAsyncTypebox } from "@fastify/type-provider-typebox";
+import { WORKER_CLOSE_CODES } from "@kairo/contracts";
 import type { Database } from "../db/client.ts";
 import { notFound } from "../errors.ts";
 import { createOrganizationRoleHook, getAuthenticationContext } from "../identity/authorization.ts";
 import { ErrorResponseSchema, OrganizationIdParamsSchema } from "../identity/schemas.ts";
 import { createWorkerAuthenticationHook, getWorkerIdentity } from "./authentication.ts";
 import type { WorkerConnectionManager } from "./manager.ts";
-import { WORKER_CLOSE_CODES } from "./protocol.ts";
 import {
   CreateWorkerBodySchema,
   UpdateWorkerBodySchema,

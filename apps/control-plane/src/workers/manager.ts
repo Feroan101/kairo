@@ -1,21 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { Value } from "@sinclair/typebox/value";
-import type { RawData, WebSocket } from "ws";
-import type { Database } from "../db/client.ts";
-import { HttpError } from "../errors.ts";
-import { recordAuditEvent } from "../identity/service.ts";
-import {
-  claimJob,
-  expireJobLeases,
-  getJobForExecution,
-  type JobAssignment,
-  type JobSummary,
-  listActiveJobsForWorker,
-  listAvailableJobsForWorker,
-  renewJobLease,
-  reportJobStatus,
-} from "../jobs/service.ts";
-import type { WorkerIdentity } from "./authentication.ts";
 import {
   WORKER_CLOSE_CODES,
   WORKER_HEARTBEAT_INTERVAL_SECONDS,
@@ -34,7 +17,24 @@ import {
   WorkerJobRenewMessageSchema,
   WorkerJobRunningMessageSchema,
   type WorkerServerMessage,
-} from "./protocol.ts";
+} from "@kairo/contracts";
+import { Value } from "@sinclair/typebox/value";
+import type { RawData, WebSocket } from "ws";
+import type { Database } from "../db/client.ts";
+import { HttpError } from "../errors.ts";
+import { recordAuditEvent } from "../identity/service.ts";
+import {
+  claimJob,
+  expireJobLeases,
+  getJobForExecution,
+  type JobAssignment,
+  type JobSummary,
+  listActiveJobsForWorker,
+  listAvailableJobsForWorker,
+  renewJobLease,
+  reportJobStatus,
+} from "../jobs/service.ts";
+import type { WorkerIdentity } from "./authentication.ts";
 import {
   markStaleWorkersOffline,
   markWorkerConnected,
@@ -107,6 +107,23 @@ function assignmentPayload(assignment: JobAssignment): WorkerJobAssignment {
     requiredCapabilities: job.requiredCapabilities,
     cancellationRequestedAt: job.cancellationRequestedAt?.toISOString() ?? null,
     cancellationReason: job.cancellationReason,
+  };
+}
+
+function jobMessageContext(parsed: unknown): { jobId?: string; leaseId?: string } {
+  if (typeof parsed !== "object" || parsed === null || !("payload" in parsed)) {
+    return {};
+  }
+  const payload = (parsed as { payload?: unknown }).payload;
+  if (typeof payload !== "object" || payload === null) {
+    return {};
+  }
+  const jobId = "jobId" in payload && typeof payload.jobId === "string" ? payload.jobId : undefined;
+  const leaseId =
+    "leaseId" in payload && typeof payload.leaseId === "string" ? payload.leaseId : undefined;
+  return {
+    ...(jobId ? { jobId } : {}),
+    ...(leaseId ? { leaseId } : {}),
   };
 }
 
@@ -374,7 +391,7 @@ export class WorkerConnectionManager {
       }
     } catch (error) {
       if (error instanceof HttpError) {
-        this.sendError(connection, error.code, error.message);
+        this.sendError(connection, error.code, error.message, jobMessageContext(parsed));
         return;
       }
       throw error;
@@ -554,7 +571,7 @@ export class WorkerConnectionManager {
       serverMessage(WORKER_MESSAGE_TYPES.jobUpdated, {
         jobId: job.id,
         status: job.status,
-        leaseId: job.leaseId ?? "",
+        leaseId: job.leaseId,
         attempt: job.attempt,
         updatedAt: job.updatedAt.toISOString(),
         finishedAt: job.finishedAt?.toISOString() ?? null,
@@ -648,8 +665,13 @@ export class WorkerConnectionManager {
     );
   }
 
-  private sendError(connection: ActiveConnection, code: string, message: string): void {
-    this.send(connection, serverMessage(WORKER_MESSAGE_TYPES.error, { code, message }));
+  private sendError(
+    connection: ActiveConnection,
+    code: string,
+    message: string,
+    context: { jobId?: string; leaseId?: string } = {},
+  ): void {
+    this.send(connection, serverMessage(WORKER_MESSAGE_TYPES.error, { code, message, ...context }));
   }
 
   private async handleClose(connection: ActiveConnection): Promise<void> {

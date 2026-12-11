@@ -75,6 +75,7 @@ Edit `.env` before starting infrastructure. `.env` is ignored by Git; never comm
 | `KAIRO_GEMINI_API_KEY_ENV`, `KAIRO_ANTHROPIC_API_KEY_ENV`, `KAIRO_OPENAI_API_KEY_ENV` | Override the environment variable name that holds a provider key | provider default |
 | `KAIRO_GEMINI_BASE_URL`, `KAIRO_ANTHROPIC_BASE_URL`, `KAIRO_OPENAI_BASE_URL`, `KAIRO_OLLAMA_BASE_URL` | Provider endpoints used by direct provider adapters | provider default or local Ollama |
 | `KAIRO_*_TIMEOUT_SECONDS`, `KAIRO_ANTHROPIC_MAX_TOKENS` | Provider request settings | 30 seconds, 1024 tokens |
+| `KAIRO_WORKER_*`, `KAIRO_CONTAINER_*` | Worker connection and execution-container settings; see `apps/worker/README.md` | documented defaults |
 
 Compose binds PostgreSQL only to `127.0.0.1`. If you change `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, or `POSTGRES_PORT`, update `DATABASE_URL` and `TEST_DATABASE_URL` to match.
 
@@ -111,7 +112,7 @@ Database integration tests require `TEST_DATABASE_URL` and a role with `CREATEDB
 
 ## Control-plane API
 
-After migrating, `pnpm --filter @kairo/control-plane start` serves the identity, access, agent management, and execution management API. Users register at `POST /v1/auth/register`, authenticate at `POST /v1/auth/login`, and use the returned bearer token for protected routes. Organizations are created at `POST /v1/organizations`; membership roles are owner, admin, and member. Agents are created and configured under `/v1/organizations/:organizationId/agents` with model, harness, tool permission, execution policy, and memory scope settings; credentials are never stored in agent configuration. Execution requests are created and inspected under `/v1/organizations/:organizationId/executions`, with requester/admin cancellation under the execution cancel route; cancellation requests are recorded by the control plane until worker integration exists. Organization admins configure Claude, Gemini, OpenAI, and Ollama connections under `/v1/organizations/:organizationId/providers`; credentials are encrypted with a deployment-configured key, never returned by the API, and validated through redacted connectivity and model-discovery routes. `GET /openapi.json` exposes the generated API contract, and `GET /health` checks the database connection. See `apps/control-plane/README.md` for the full route list.
+After migrating, `pnpm --filter @kairo/control-plane start` serves the identity, access, agent management, and execution management API. Users register at `POST /v1/auth/register`, authenticate at `POST /v1/auth/login`, and use the returned bearer token for protected routes. Organizations are created at `POST /v1/organizations`; membership roles are owner, admin, and member. Agents are created and configured under `/v1/organizations/:organizationId/agents` with model, harness, tool permission, execution policy, and memory scope settings; credentials are never stored in agent configuration. Execution requests are created and inspected under `/v1/organizations/:organizationId/executions`, with requester/admin cancellation under the execution cancel route; cancellation requests are delivered to the assigned worker when one is connected. Organization admins configure Claude, Gemini, OpenAI, and Ollama connections under `/v1/organizations/:organizationId/providers`; credentials are encrypted with a deployment-configured key, never returned by the API, and validated through redacted connectivity and model-discovery routes. `GET /openapi.json` exposes the generated API contract, and `GET /health` checks the database connection. See `apps/control-plane/README.md` for the full route list.
 
 ## Resetting local data
 
@@ -211,7 +212,19 @@ docker run --rm \
   --provider ollama --model gemma3:270m --task "Reply with a short confirmation."
 ```
 
-`localhost` is only correct when the harness itself runs on the machine hosting Ollama. In a container or distributed deployment, configure a reachable host or gateway endpoint. Runtime resource limits, network policy, and workspace mounts remain the responsibility of the future execution runtime; this image only provides the standalone harness entrypoint.
+`localhost` is only correct when the harness itself runs on the machine hosting Ollama. In a container or distributed deployment, configure a reachable host or gateway endpoint. The worker applies resource limits, network isolation, and workspace mounts when it launches an execution container; this image provides the harness entrypoint, but harness wiring inside the worker is milestone 6.4.
+
+## Execution worker
+
+`apps/worker` connects outbound to the control plane, claims durable jobs, and runs each job in an isolated Docker-compatible container. The worker validates assignments and leases, captures output and exit status, renews leases, handles cancellation, adopts containers after reconnection, and removes containers and workspaces that are no longer assigned.
+
+Execution containers run as a numeric non-root user with all capabilities dropped, `no-new-privileges`, a read-only root filesystem, a size-limited `/tmp`, no network access, and CPU, memory, PID, and duration limits. The only host filesystem mount is the per-job workspace at `/workspace`.
+
+```sh
+KAIRO_WORKER_TOKEN=<worker-token> pnpm --filter @kairo/worker start
+```
+
+The harness process is not launched inside the container yet; that integration is milestone 6.4. See `apps/worker/README.md` for configuration, the Podman socket setup, security details, tests, and current limitations.
 
 Model tool decisions must be native provider tool calls or the strictly validated JSON action format `{"type":"tool_call","tool_calls":[...]}`. Plain text is treated only as a final answer and is never executed.
 

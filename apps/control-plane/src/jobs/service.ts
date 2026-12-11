@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { WorkerCapabilities } from "@kairo/contracts";
 import { and, count, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client.ts";
 import { executions, jobs, workers } from "../db/schema.ts";
@@ -8,7 +9,6 @@ import {
   type ExecutionStatus,
 } from "../executions/lifecycle.ts";
 import { recordAuditEvent } from "../identity/service.ts";
-import type { WorkerCapabilities } from "../workers/protocol.ts";
 import {
   ACTIVE_JOB_STATUSES,
   assertValidJobTransition,

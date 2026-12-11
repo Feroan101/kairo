@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { WorkerCapabilities } from "@kairo/contracts";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAgent } from "../src/agents/service.ts";
@@ -20,7 +21,6 @@ import {
   requestJobCancellation,
 } from "../src/jobs/service.ts";
 import { hashWorkerToken } from "../src/workers/credentials.ts";
-import type { WorkerCapabilities } from "../src/workers/protocol.ts";
 import { createWorker, markWorkerConnected, type WorkerSummary } from "../src/workers/service.ts";
 import { validAgentConfiguration } from "./helpers/agent-configuration.ts";
 import { createTestDatabase, type TestDatabase } from "./helpers/database.ts";

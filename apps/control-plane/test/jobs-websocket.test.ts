@@ -404,6 +404,80 @@ describe("job WebSocket coordination", () => {
     reconnected.close(1000, "done");
   });
 
+  it("includes job and lease context when rejecting a job message", async () => {
+    const owner = await setupUser("job-ws-error-context");
+    const organization = await createOrganization(owner.token);
+    const agent = await createAgent(owner.token, organization.id);
+    const worker = await registerWorker(owner.token, organization.id);
+
+    const socket = await connect(worker.token);
+    expect((await nextMessage(socket)).type).toBe("worker.registered");
+
+    const available = nextMessage(socket);
+    await createExecution(owner.token, organization.id, agent.id);
+    const jobId = (await available).payload.jobId;
+    if (typeof jobId !== "string") throw new Error("Expected a queued job id");
+
+    const claimed = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.claim", { jobId });
+    const claim = await claimed;
+    expect(claim.type).toBe("worker.job.claimed");
+    const wrongLeaseId = randomUUID();
+
+    const error = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.running", { jobId, leaseId: wrongLeaseId });
+    expect(await error).toMatchObject({
+      type: "worker.error",
+      payload: {
+        code: "LEASE_OWNERSHIP_MISMATCH",
+        jobId,
+        leaseId: wrongLeaseId,
+      },
+    });
+
+    socket.close(1000, "done");
+  });
+
+  it("sends a null lease when a retryable failure requeues a job", async () => {
+    const owner = await setupUser("job-ws-retry-update");
+    const organization = await createOrganization(owner.token);
+    const agent = await createAgent(owner.token, organization.id);
+    const worker = await registerWorker(owner.token, organization.id);
+
+    const socket = await connect(worker.token);
+    expect((await nextMessage(socket)).type).toBe("worker.registered");
+
+    const available = nextMessage(socket);
+    await createExecution(owner.token, organization.id, agent.id);
+    const jobId = (await available).payload.jobId;
+    if (typeof jobId !== "string") throw new Error("Expected a queued job id");
+
+    const claimed = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.claim", { jobId });
+    const leaseId = (await claimed).payload.leaseId;
+    if (typeof leaseId !== "string") throw new Error("Expected a job lease");
+
+    const updated = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.failed", {
+      jobId,
+      leaseId,
+      failureCode: "RUNTIME_UNAVAILABLE",
+      reason: "Runtime restart",
+      retryable: true,
+    });
+    expect(await updated).toMatchObject({
+      type: "worker.job.updated",
+      payload: {
+        jobId,
+        status: "queued",
+        leaseId: null,
+        attempt: 1,
+      },
+    });
+
+    socket.close(1000, "done");
+  });
+
   it("notifies a newly connected worker about already queued jobs", async () => {
     const owner = await setupUser("job-ws-queued");
     const organization = await createOrganization(owner.token);
