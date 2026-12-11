@@ -1,5 +1,5 @@
-import { type Static, Type } from "@sinclair/typebox";
-import type { JobRequirements } from "../jobs/requirements.ts";
+import { type Static, type TSchema, Type } from "@sinclair/typebox";
+import { JobRequirementsSchema } from "./job-requirements.js";
 
 export const WORKER_SCHEMA_VERSION = "1.0.0";
 export const WORKER_HEARTBEAT_INTERVAL_SECONDS = 15;
@@ -159,145 +159,179 @@ export type WorkerInboundMessage =
   | WorkerJobFailedMessage
   | WorkerJobCancelledMessage;
 
-export interface WorkerJobAssignment {
-  jobId: string;
-  organizationId: string;
-  executionId: string;
-  agentId: string;
-  task: string;
-  correlationId: string | null;
-  status: string;
-  leaseId: string;
-  leaseExpiresAt: string;
-  attempt: number;
-  maxAttempts: number;
-  requiredCapabilities: JobRequirements;
-  cancellationRequestedAt: string | null;
-  cancellationReason: string | null;
+const NullableStringSchema = Type.Union([Type.String(), Type.Null()]);
+export const WorkerJobAssignmentSchema = Type.Object(
+  {
+    jobId: Type.String({ pattern: UUID_PATTERN }),
+    organizationId: Type.String({ pattern: UUID_PATTERN }),
+    executionId: Type.String({ pattern: UUID_PATTERN }),
+    agentId: Type.String({ pattern: UUID_PATTERN }),
+    task: Type.String({ maxLength: 1_000_000 }),
+    correlationId: NullableStringSchema,
+    status: Type.String({ minLength: 1, maxLength: 40 }),
+    leaseId: Type.String({ pattern: UUID_PATTERN }),
+    leaseExpiresAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+    attempt: Type.Integer({ minimum: 0, maximum: 1_000_000 }),
+    maxAttempts: Type.Integer({ minimum: 1, maximum: 1_000_000 }),
+    requiredCapabilities: JobRequirementsSchema,
+    cancellationRequestedAt: Type.Union([Type.String({ pattern: TIMESTAMP_PATTERN }), Type.Null()]),
+    cancellationReason: NullableStringSchema,
+  },
+  { additionalProperties: false, description: "Active job assignment delivered to a worker." },
+);
+
+export type WorkerJobAssignment = Static<typeof WorkerJobAssignmentSchema>;
+
+function serverMessageSchema<TType extends string, TPayload extends TSchema>(
+  type: TType,
+  payload: TPayload,
+) {
+  return Type.Object(
+    {
+      messageId: Type.String({ pattern: UUID_PATTERN }),
+      type: Type.Literal(type),
+      schemaVersion: Type.Literal(WORKER_SCHEMA_VERSION),
+      createdAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+      payload,
+    },
+    { additionalProperties: false },
+  );
 }
 
-export interface WorkerJobAvailableMessage {
-  messageId: string;
-  type: "worker.job.available";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: {
-    jobId: string;
-    organizationId: string;
-    executionId: string;
-    agentId: string;
-    requiredCapabilities: JobRequirements;
-    createdAt: string;
-  };
-}
+export const WorkerJobAvailableMessageSchema = serverMessageSchema(
+  "worker.job.available",
+  Type.Object(
+    {
+      jobId: Type.String({ pattern: UUID_PATTERN }),
+      organizationId: Type.String({ pattern: UUID_PATTERN }),
+      executionId: Type.String({ pattern: UUID_PATTERN }),
+      agentId: Type.String({ pattern: UUID_PATTERN }),
+      requiredCapabilities: JobRequirementsSchema,
+      createdAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-export interface WorkerJobAssignedMessage {
-  messageId: string;
-  type: "worker.job.assigned";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: WorkerJobAssignment;
-}
+export const WorkerJobAssignedMessageSchema = serverMessageSchema(
+  "worker.job.assigned",
+  WorkerJobAssignmentSchema,
+);
 
-export interface WorkerJobClaimedMessage {
-  messageId: string;
-  type: "worker.job.claimed";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: WorkerJobAssignment;
-}
+export const WorkerJobClaimedMessageSchema = serverMessageSchema(
+  "worker.job.claimed",
+  WorkerJobAssignmentSchema,
+);
 
-export interface WorkerJobRenewedMessage {
-  messageId: string;
-  type: "worker.job.renewed";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: {
-    jobId: string;
-    leaseId: string;
-    leaseExpiresAt: string;
-    serverTime: string;
-  };
-}
+export const WorkerJobRenewedMessageSchema = serverMessageSchema(
+  "worker.job.renewed",
+  Type.Object(
+    {
+      jobId: Type.String({ pattern: UUID_PATTERN }),
+      leaseId: Type.String({ pattern: UUID_PATTERN }),
+      leaseExpiresAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+      serverTime: Type.String({ pattern: TIMESTAMP_PATTERN }),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-export interface WorkerJobUpdatedMessage {
-  messageId: string;
-  type: "worker.job.updated";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: {
-    jobId: string;
-    status: string;
-    leaseId: string;
-    attempt: number;
-    updatedAt: string;
-    finishedAt: string | null;
-    failureCode: string | null;
-    cancellationRequestedAt: string | null;
-  };
-}
+export const WorkerJobUpdatedMessageSchema = serverMessageSchema(
+  "worker.job.updated",
+  Type.Object(
+    {
+      jobId: Type.String({ pattern: UUID_PATTERN }),
+      status: Type.String({ minLength: 1, maxLength: 40 }),
+      leaseId: Type.Union([Type.String({ pattern: UUID_PATTERN }), Type.Null()]),
+      attempt: Type.Integer({ minimum: 0, maximum: 1_000_000 }),
+      updatedAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+      finishedAt: Type.Union([Type.String({ pattern: TIMESTAMP_PATTERN }), Type.Null()]),
+      failureCode: NullableStringSchema,
+      cancellationRequestedAt: Type.Union([
+        Type.String({ pattern: TIMESTAMP_PATTERN }),
+        Type.Null(),
+      ]),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-export interface WorkerJobCancelMessage {
-  messageId: string;
-  type: "worker.job.cancel";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: {
-    jobId: string;
-    leaseId: string;
-    reason: string | null;
-    requestedAt: string;
-  };
-}
+export const WorkerJobCancelMessageSchema = serverMessageSchema(
+  "worker.job.cancel",
+  Type.Object(
+    {
+      jobId: Type.String({ pattern: UUID_PATTERN }),
+      leaseId: Type.String({ pattern: UUID_PATTERN }),
+      reason: NullableStringSchema,
+      requestedAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-export interface WorkerRegisteredMessage {
-  messageId: string;
-  type: "worker.registered";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: {
-    connectionId: string;
-    workerId: string;
-    organizationId: string;
-    heartbeatIntervalSeconds: number;
-    heartbeatTimeoutSeconds: number;
-    serverTime: string;
-  };
-}
+export const WorkerRegisteredMessageSchema = serverMessageSchema(
+  "worker.registered",
+  Type.Object(
+    {
+      connectionId: Type.String({ pattern: UUID_PATTERN }),
+      workerId: Type.String({ pattern: UUID_PATTERN }),
+      organizationId: Type.String({ pattern: UUID_PATTERN }),
+      heartbeatIntervalSeconds: Type.Integer({ minimum: 1, maximum: 3_600 }),
+      heartbeatTimeoutSeconds: Type.Integer({ minimum: 1, maximum: 86_400 }),
+      serverTime: Type.String({ pattern: TIMESTAMP_PATTERN }),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-export interface WorkerHeartbeatAckMessage {
-  messageId: string;
-  type: "worker.heartbeat.ack";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: {
-    workerId: string;
-    serverTime: string;
-    heartbeatTimeoutSeconds: number;
-  };
-}
+export const WorkerHeartbeatAckMessageSchema = serverMessageSchema(
+  "worker.heartbeat.ack",
+  Type.Object(
+    {
+      workerId: Type.String({ pattern: UUID_PATTERN }),
+      serverTime: Type.String({ pattern: TIMESTAMP_PATTERN }),
+      heartbeatTimeoutSeconds: Type.Integer({ minimum: 1, maximum: 86_400 }),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-export interface WorkerErrorMessage {
-  messageId: string;
-  type: "worker.error";
-  schemaVersion: typeof WORKER_SCHEMA_VERSION;
-  createdAt: string;
-  payload: {
-    code: string;
-    message: string;
-  };
-}
+export const WorkerErrorMessageSchema = serverMessageSchema(
+  "worker.error",
+  Type.Object(
+    {
+      code: Type.String({ pattern: "^[A-Z][A-Z0-9_]{0,63}$" }),
+      message: Type.String({ maxLength: 1_000 }),
+      jobId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
+      leaseId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-export type WorkerServerMessage =
-  | WorkerRegisteredMessage
-  | WorkerHeartbeatAckMessage
-  | WorkerErrorMessage
-  | WorkerJobAvailableMessage
-  | WorkerJobAssignedMessage
-  | WorkerJobClaimedMessage
-  | WorkerJobRenewedMessage
-  | WorkerJobUpdatedMessage
-  | WorkerJobCancelMessage;
+export const WorkerServerMessageSchema = Type.Union([
+  WorkerRegisteredMessageSchema,
+  WorkerHeartbeatAckMessageSchema,
+  WorkerErrorMessageSchema,
+  WorkerJobAvailableMessageSchema,
+  WorkerJobAssignedMessageSchema,
+  WorkerJobClaimedMessageSchema,
+  WorkerJobRenewedMessageSchema,
+  WorkerJobUpdatedMessageSchema,
+  WorkerJobCancelMessageSchema,
+]);
+
+export type WorkerJobAvailableMessage = Static<typeof WorkerJobAvailableMessageSchema>;
+export type WorkerJobAssignedMessage = Static<typeof WorkerJobAssignedMessageSchema>;
+export type WorkerJobClaimedMessage = Static<typeof WorkerJobClaimedMessageSchema>;
+export type WorkerJobRenewedMessage = Static<typeof WorkerJobRenewedMessageSchema>;
+export type WorkerJobUpdatedMessage = Static<typeof WorkerJobUpdatedMessageSchema>;
+export type WorkerJobCancelMessage = Static<typeof WorkerJobCancelMessageSchema>;
+export type WorkerRegisteredMessage = Static<typeof WorkerRegisteredMessageSchema>;
+export type WorkerHeartbeatAckMessage = Static<typeof WorkerHeartbeatAckMessageSchema>;
+export type WorkerErrorMessage = Static<typeof WorkerErrorMessageSchema>;
+
+export type WorkerServerMessage = Static<typeof WorkerServerMessageSchema>;
 
 export const WORKER_CLOSE_CODES = {
   invalidMessage: 4400,

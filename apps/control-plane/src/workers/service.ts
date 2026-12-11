@@ -1,10 +1,10 @@
+import type { WorkerCapabilities, WorkerHealthReported } from "@kairo/contracts";
 import { and, eq, isNull, lt, ne, or } from "drizzle-orm";
 import type { Database } from "../db/client.ts";
 import { workers } from "../db/schema.ts";
 import { conflict, HttpError } from "../errors.ts";
 import { recordAuditEvent } from "../identity/service.ts";
 import { createWorkerToken } from "./credentials.ts";
-import type { WorkerCapabilities, WorkerHealthReported } from "./protocol.ts";
 
 export type WorkerRow = typeof workers.$inferSelect;
 export type WorkerStatus = WorkerRow["status"];

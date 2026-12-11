@@ -1,5 +1,27 @@
 {
   "name": "@kairo/worker",
   "version": "0.0.0",
-  "private": true
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=../../.env --import tsx src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@kairo/contracts": "workspace:*",
+    "@sinclair/typebox": "0.34.52",
+    "dockerode": "5.0.1",
+    "pino": "10.4.0",
+    "tsx": "4.23.15",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@kairo/config": "workspace:*",
+    "@types/dockerode": "4.0.2",
+    "@types/node": "24.19.2",
+    "@types/ws": "8.18.2",
+    "typescript": "7.0.2",
+    "vitest": "5.1.1"
+  }
 }

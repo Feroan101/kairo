@@ -224,15 +224,17 @@ Additional provider adapters follow the same interface.
 - Retry classification.
 - Lease expiration and reconciliation.
 
-#### 6.3 Container runtime
+#### 6.3 Container runtime (complete)
 
 - Implement the runtime abstraction.
 - Integrate the Docker Engine API.
 - Create and configure execution containers.
-- Start and stop harness instances.
+- Start and stop execution containers.
 - Apply resource limits.
 - Capture container output and exit status.
 - Clean up terminated executions.
+
+Harness process launch and event forwarding inside the execution container are delivered in 6.4.
 
 #### 6.4 Harness integration
 
