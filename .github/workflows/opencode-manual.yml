@@ -1,4 +1,3 @@
-
 name: OpenCode Manual
 
 on:
@@ -66,7 +65,7 @@ jobs:
         run: |
           opencode run \
             --model opencode/deepseek-v4.1-flash-free \
-            --dir . \
+            --auto \
             "Complete this task in the repository:
 
           $PROMPT
