@@ -1,0 +1,125 @@
+
+name: OpenCode Manual
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "What should OpenCode work on?"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: opencode-manual-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  opencode:
+    name: Run OpenCode task
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Install OpenCode
+        run: npm install --global @opencode/cli
+
+      - name: Create task branch
+        id: branch
+        env:
+          PROMPT: ${{ inputs.prompt }}
+        run: |
+          SLUG=$(printf '%s' "$PROMPT" \
+            | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' \
+            | cut -c1-40 \
+            | sed -E 's/-+$//')
+
+          if [ -z "$SLUG" ]; then
+            SLUG="task"
+          fi
+
+          BRANCH="opencode/manual/${SLUG}-${GITHUB_RUN_ID}"
+
+          git switch -c "$BRANCH"
+
+          echo "name=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+          echo "base=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Run OpenCode
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          PROMPT: ${{ inputs.prompt }}
+        run: |
+          opencode run \
+            --model opencode/deepseek-v4.1-flash-free \
+            --dir . \
+            "Complete this task in the repository:
+
+          $PROMPT
+
+          Follow the repository's existing architecture, conventions, and instructions.
+          Inspect relevant code before making changes.
+          Run appropriate tests and checks.
+          Do not create branches, commit, push, or open pull requests.
+          The workflow will handle Git operations after you finish."
+
+      - name: Commit and push changes
+        id: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "OpenCode made no changes. No PR will be created."
+            exit 0
+          fi
+
+          git commit -m "feat: complete OpenCode manual task"
+          git push origin "${{ steps.branch.outputs.name }}"
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create pull request
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROMPT: ${{ inputs.prompt }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+          BASE: ${{ steps.branch.outputs.base }}
+          SLUG: ${{ steps.branch.outputs.slug }}
+        run: |
+          TITLE="OpenCode: ${SLUG//-/ }"
+
+          {
+            echo "## Task"
+            echo
+            printf '%s\n' "$PROMPT"
+            echo
+            echo "## Execution"
+            echo "- Automated by OpenCode through GitHub Actions."
+            echo "- Base branch: \`$BASE\`"
+            echo "- Task branch: \`$BRANCH\`"
+            echo
+            echo "## Review"
+            echo "Please review the changes and CI results before merging."
+          } > pr-body.md
+
+          gh pr create \
+            --base "$BASE" \
+            --head "$BRANCH" \
+            --title "$TITLE" \
+            --body-file pr-body.md
