@@ -21,7 +21,7 @@ jobs:
   opencode:
     name: Run OpenCode task
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
@@ -38,7 +38,9 @@ jobs:
         env:
           PROMPT: ${{ inputs.prompt }}
         run: |
-          SLUG=$(printf '%s' "$PROMPT" \
+          FIRST_LINE=$(printf '%s\n' "$PROMPT" | head -n 1)
+
+          SLUG=$(printf '%s' "$FIRST_LINE" \
             | tr '[:upper:]' '[:lower:]' \
             | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' \
             | cut -c1-40 \
@@ -50,6 +52,7 @@ jobs:
 
           BRANCH="opencode/manual/${SLUG}-${GITHUB_RUN_ID}"
 
+          git check-ref-format --branch "$BRANCH"
           git switch -c "$BRANCH"
 
           echo "name=$BRANCH" >> "$GITHUB_OUTPUT"
