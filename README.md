@@ -1,48 +1,267 @@
+<p align="center">
+  <img src="assets/kairo-banner.png" alt="Kairo" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/Feroan101/kairo/actions/workflows/ci.yml"><img src="https://github.com/Feroan101/kairo/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache 2.0 license"></a>
+</p>
+
 # Kairo
 
-An open-source platform for building, running, and managing AI agents.
+**An open-source, cloud-native AI harness and execution platform.**
 
-Kairo provides the infrastructure to run AI agent harnesses in isolated environments, orchestrate their execution, and manage workloads across cloud and self-hosted deployments. Its native harness owns the execution loop, tool invocation, execution state, and model provider interface.
+Kairo is the layer between a model and the work an agent performs. It provides a native ReAct harness, isolated execution containers, durable jobs and leases, organization-scoped APIs, and a common interface for hosted and locally served models. Execution containers run in bounded workspaces with explicit tools, permissions, and execution limits instead of operating as unrestricted scripts around a chat completion.
 
-### Goals
+Kairo is not a wrapper around an external agent framework. Its execution loop, tool boundary, provider interface, execution state, and worker infrastructure are part of the platform.
 
-- Open source: Designed for community development and contributions.
-- Self-hostable: Run Kairo on your own infrastructure.
-- Extensible: Support different agent frameworks and runtimes.
-- Cloud-native: Built with scalable execution and orchestration in mind.
+## Why Kairo
 
-### Status
+A model API gives you reasoning. It does not give you durable execution state, isolated workspaces, scoped credentials, tool authorization, worker scheduling, or an inspectable record of what happened.
 
-Early development. This repository currently contains the development foundation and application scaffolds; platform functionality is implemented in later phases.
+Kairo treats those as platform responsibilities:
+
+- **The control plane** owns identity, organizations, agent configuration, provider connections, execution state, and durable job records.
+- **The worker** claims assigned jobs, maintains leases, and manages isolated container lifecycles.
+- **The native harness** owns the ReAct loop, context, tool invocation, checkpoints, and structured events.
+- **Provider adapters** translate between Kairo's model interface and OpenAI, Anthropic, Gemini, and Ollama.
+- **Shared contracts** keep the TypeScript services and Python harness aligned at runtime.
+
+The baseline is deliberately small: PostgreSQL for durable state, authenticated WebSockets for worker dispatch, and a Docker-compatible runtime for execution. Jobs and leases remain authoritative in PostgreSQL; WebSocket delivery is not treated as durable state.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    CLIENT["API clients"]
+
+    subgraph CP["Control plane"]
+        API["Fastify REST API"]
+        IAM["Identity and access"]
+        AGENTS["Agent management"]
+        EXEC["Execution and job state"]
+        PROVIDERS["Provider connections"]
+        GATEWAY["Worker gateway"]
+    end
+
+    DB[("PostgreSQL")]
+    CLOUD["OpenAI / Anthropic / Gemini"]
+    OLLAMA["Ollama"]
+
+    subgraph RUN["Execution infrastructure"]
+        WORKER["Worker"]
+        RUNTIME["Docker-compatible runtime"]
+        CONTAINER["Isolated execution container<br/>per-job workspace at /workspace"]
+    end
+
+    HARNESS["Python harness<br/>ReAct loop, tools, events"]
+
+    CLIENT --> API
+    API --> IAM
+    API --> AGENTS
+    API --> EXEC
+    API --> PROVIDERS
+    IAM --> DB
+    AGENTS --> DB
+    EXEC --> DB
+    PROVIDERS --> DB
+    GATEWAY --> EXEC
+    WORKER <-->|"outbound authenticated WebSocket"| GATEWAY
+    WORKER --> RUNTIME
+    RUNTIME --> CONTAINER
+    CONTAINER -.->|"harness image or standalone CLI"| HARNESS
+    HARNESS --> CLOUD
+    HARNESS --> OLLAMA
+```
+
+The control plane is a modular Fastify application. It owns the PostgreSQL schema, migrations, authentication, organization membership, agent configuration, execution records, provider connections, worker registration, and job coordination. An execution and its corresponding job are created in the same transaction.
+
+Workers connect outbound to the control plane, so they do not need inbound network access. They claim eligible jobs, acknowledge progress, renew leases, report terminal state, and clean up their containers and temporary workspaces. The worker owns the container lifecycle; the Python harness is packaged separately and can be exercised through its standalone CLI or the base runtime image.
+
+In a managed execution, the harness does not get to expand its own authority. Tool permissions and execution limits are assembled from agent configuration, while the harness validates each tool call against its immutable registry snapshot and granted permissions before invoking a handler.
+
+## Execution model
+
+An **agent** is durable configuration. An **execution** is one run of that agent. Separating them allows an agent to accumulate identity, configuration, and history without keeping a harness process alive.
+
+Execution records move through `queued`, `starting`, `running`, `recovering`, `completed`, `failed`, and `cancelled`. Durable jobs use `queued`, `claimed`, `accepted`, `running`, `completed`, `failed`, and `cancelled`. A worker claim is protected by a lease; the control plane's stale-state sweeper retries work while attempts remain, fails it when attempts are exhausted, or cancels it when cancellation was requested.
+
+Creating an execution queues a job for the selected agent. A connected worker in the same organization can claim it, then receives job requirements, attempt limits, and lease information. Workers renew leases while the container runs. Cancellation of queued work is immediate; cancellation of active work is delivered to the assigned worker connection.
+
+The harness records logical checkpoints at execution start, before model requests, after model responses, after tool results, and before completion. A checkpoint records whether the execution is at a safe boundary and whether an interrupted operation can resume or needs reconciliation. It does not assume that an in-progress external side effect is replayable.
+
+Execution containers are restricted by default:
+
+- Numeric non-root user, all Linux capabilities dropped, and `no-new-privileges`.
+- Read-only root filesystem and a size-limited `noexec,nosuid,nodev` temporary filesystem.
+- No network access (`none`) and no host container-runtime socket.
+- CPU, memory, swap, PID, and execution-duration limits.
+- One per-job workspace mounted at `/workspace`.
+
+Structured execution events cover lifecycle transitions, model requests, tool activity, checkpoints, and terminal outcomes. Events use versioned envelopes and are redacted before emission; secret-shaped fields, bearer tokens, prompts, messages, and task text are not written as ordinary event payloads. Hidden model reasoning is never treated as execution history.
+
+## Agents, tools, and memory
+
+### Agent configuration
+
+An agent stores its model provider, model, harness version, optional provider connection, system instructions, model settings, tool permissions, granted permissions, execution policy, and memory scope. Execution policies bound iterations, model requests, tool calls, and wall-clock time.
+
+Provider credentials are never part of an agent's configuration. Secret-shaped keys are rejected by API validation, and provider connections are organization-scoped, encrypted with AES-256-GCM using a deployment key, and returned without secrets or ciphertext.
+
+### The ReAct loop
+
+The native harness follows a ReAct-style cycle:
+
+1. Build the model context from the task, system instructions, conversation state, and authorized tool definitions.
+2. Ask the selected provider for the next decision.
+3. If the model returns a final answer, finish. If it requests tools, validate permissions and arguments, execute the authorized calls, and convert results into structured observations.
+4. Update the context and continue until the task completes, an execution limit is reached, cancellation occurs, or a failure is terminal.
+
+The model may request actions, but it does not control permissions, checkpointing, tool execution, or platform lifecycle transitions. Plain model text is treated as a final answer; tool use must arrive as native provider tool calls or Kairo's strictly validated JSON action format.
+
+### Tools and permissions
+
+Tools are registered through `ToolRegistry` with a unique name, description, JSON Schema input definition, handler, `allowed` flag, required permissions, and timeout. A run receives an immutable registry snapshot and an immutable set of granted permissions, so later registry changes cannot expand access mid-execution.
+
+Before a handler runs, the harness rejects unknown tools, disallowed tools, missing permissions, and arguments that do not match the declared schema. Handler failures, invalid results, and timeouts become structured `ToolResult` errors that the ReAct loop can observe. Tool activity is emitted through the same versioned event system.
+
+### Memory scope
+
+Kairo separates private agent memory from shared team memory. Private memory belongs to one agent and is not automatically available to other agents. Shared memory is scoped to a team or workflow and permission-controlled.
+
+The control plane records an agent memory scope of `private` or `organization`. The harness exposes separate `AgentMemory` and `TeamMemory` interfaces for retrieval and updates, with Pydantic models that validate ownership and scope. The storage design places structured memory records in PostgreSQL and larger documents and artifacts in S3-compatible object storage, referenced by metadata rather than embedded in structured records.
+
+## Model providers
+
+The provider interface normalizes requests, responses, streaming, native tool calls, tool results, token usage, finish reasons, model discovery, capabilities, and retry-classified errors. Provider-specific behavior stays in the adapter.
+
+Kairo includes adapters for:
+
+- **Anthropic** and **OpenAI** through their official SDKs.
+- **Google Gemini** through the official Google Gen AI SDK.
+- **Ollama** through a direct HTTP adapter for locally served models.
+
+`ProviderSettings.from_env()` enables only providers whose credentials or endpoints are present. Using a hosted provider requires its API key; the mock provider and a local Ollama server do not require a cloud credential. API keys stay in the environment for the standalone harness and in encrypted provider connections for the control plane. Capability checks happen before a model request, so unsupported streaming or tool use fails explicitly instead of surfacing as a provider-specific error.
+
+For distributed deployments, an Ollama endpoint must be reachable from the process or container that makes the request. `localhost` inside an execution container refers to that container, not automatically to the user's machine or the control-plane host.
+
+## API
+
+The control plane exposes REST routes for identity, organizations, agents, executions, jobs, providers, and workers. `/openapi.json` serves the generated OpenAPI 3.1 document, and `/health` checks the database connection. Authenticated routes use `Authorization: Bearer <token>`.
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /v1/auth/register`, `POST /v1/auth/login` | Create an account and obtain a session token. |
+| `POST /v1/organizations` | Create an organization; the creator becomes its owner. |
+| `POST /v1/organizations/:organizationId/agents` | Create an agent with model, tool, policy, and memory configuration. |
+| `POST /v1/organizations/:organizationId/providers` | Register an organization-scoped Claude, Gemini, OpenAI, or Ollama connection. |
+| `POST /v1/organizations/:organizationId/executions` | Queue an execution for an agent. |
+| `GET /v1/organizations/:organizationId/executions/:executionId` | Read execution status and lifecycle metadata. |
+| `POST /v1/organizations/:organizationId/executions/:executionId/cancel` | Request cancellation of queued or active work. |
+| `GET /v1/organizations/:organizationId/jobs/:jobId` | Inspect the durable job backing an execution. |
+| `POST /v1/organizations/:organizationId/workers` | Register a worker and receive its one-time bearer token. |
+| `GET /openapi.json`, `GET /health` | Read the API contract or check service health. |
+
+The following workflow creates an organization, an agent, and an execution. It uses `jq` only to extract identifiers; the API responses can also be read manually.
+
+```sh
+BASE=http://127.0.0.1:3000
+PASSWORD='replace-with-a-long-password'
+
+curl -sS -X POST "$BASE/v1/auth/register" \
+  -H 'content-type: application/json' \
+  -d "{\"email\":\"dev@example.com\",\"password\":\"$PASSWORD\",\"displayName\":\"Dev\"}"
+
+TOKEN=$(curl -sS -X POST "$BASE/v1/auth/login" \
+  -H 'content-type: application/json' \
+  -d "{\"email\":\"dev@example.com\",\"password\":\"$PASSWORD\"}" | jq -r .token)
+
+ORG_ID=$(curl -sS -X POST "$BASE/v1/organizations" \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"name":"Local Lab"}' | jq -r .id)
+
+AGENT_ID=$(curl -sS -X POST "$BASE/v1/organizations/$ORG_ID/agents" \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+    "name": "repo-maintainer",
+    "description": "Inspects a workspace and returns a focused change plan.",
+    "configuration": {
+      "modelProvider": "ollama",
+      "model": "gemma3:270m",
+      "harnessVersion": "0.0.0",
+      "systemInstructions": "Inspect the workspace and report what you verified.",
+      "modelSettings": {
+        "temperature": 0.2,
+        "maxTokens": 2048,
+        "streamResponses": true
+      },
+      "executionPolicy": {
+        "maxIterations": 8,
+        "maxModelRequests": 8,
+        "maxToolCalls": 16,
+        "timeoutSeconds": 900
+      },
+      "memoryScope": "private"
+    }
+  }' | jq -r .id)
+
+EXECUTION_ID=$(curl -sS -X POST "$BASE/v1/organizations/$ORG_ID/executions" \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d "{\"agentId\":\"$AGENT_ID\",\"task\":\"Inspect the repository layout and propose the smallest change that adds a health check.\"}" \
+  | jq -r .id)
+
+curl -sS "$BASE/v1/organizations/$ORG_ID/executions/$EXECUTION_ID" \
+  -H "authorization: Bearer $TOKEN"
+```
+
+If the agent references a provider connection, the selected model must already be available for that connection and satisfy the requested streaming and tool-calling capabilities.
 
 ## Repository layout
 
-| Path | Purpose |
-| --- | --- |
-| `apps/web` | React frontend |
-| `apps/control-plane` | Fastify control plane |
-| `apps/worker` | Execution worker |
-| `packages/contracts` | Shared API and message contracts |
-| `packages/config` | Shared TypeScript configuration |
-| `packages/sdk` | Public TypeScript client |
-| `harness/kairo_harness` | Native Python harness project |
-| `runtime/base` | Base harness image |
-| `runtime/environments` | Specialized workload images |
-| `deploy/compose` | Docker Compose deployment |
-| `deploy/config` | Deployment configuration |
-| `docs` | Authoritative project documentation |
-| `tests/integration` | Integration tests |
-| `tests/e2e` | Browser end-to-end tests |
+```text
+kairo/
+├── apps/
+│   ├── control-plane/    Fastify API, PostgreSQL schema, jobs, providers, workers
+│   ├── worker/           job claims, leases, Docker runtime, workspace lifecycle
+│   └── web/              React and Vite web client
+├── packages/
+│   └── contracts/        JSON Schema v1 contracts and shared fixtures
+├── harness/
+│   └── kairo_harness/    ReAct harness, provider adapters, tools, memory, CLI
+├── runtime/
+│   └── base/             non-root harness image
+├── docs/                 authoritative project documentation
+└── docker-compose.yml    local PostgreSQL 17 development service
+```
 
-## Prerequisites
+## Technology
+
+| Layer | Technology | Responsibility |
+| --- | --- | --- |
+| Web client | React, TypeScript, Vite | Browser interface workspace. |
+| Control plane | Node.js, Fastify, TypeBox, Drizzle ORM | REST API, authorization, persistence, and job coordination. |
+| Database | PostgreSQL | Durable platform state, execution records, jobs, leases, and audit data. |
+| Worker | Node.js, TypeScript, Docker Engine API | Outbound job execution, container lifecycle, leases, and cleanup. |
+| Native harness | Python, asyncio, Pydantic v2, HTTPX | ReAct execution, tools, context, checkpoints, and events. |
+| Model access | OpenAI, Anthropic, Google Gen AI SDKs; Ollama HTTP | Provider-specific translation behind one interface. |
+| Contracts | JSON Schema 2020-12, OpenAPI 3.1 | Versioned envelopes and shared validation fixtures across TypeScript and Python. |
+| Runtime | Docker-compatible containers | Isolated, non-root execution with workspace-scoped mounts and resource limits. |
+| Quality | Vitest, pytest, Biome, Ruff | Unit and integration tests, formatting, linting, and type checking. |
+
+## Getting started
+
+### Prerequisites
 
 - Docker Engine with the Compose v2 plugin, or a compatible Compose provider.
-- Node.js 24.19.0 (pinned in `.node-version`)
-- Corepack (included with Node.js)
-- Python 3.13.13 (pinned in `.python-version`)
-- uv `>=0.11.11,<0.12` (pinned in the harness project)
+- Node.js 24.19.0, pinned in `.node-version`, with Corepack.
+- Python 3.13.13, pinned in `.python-version`.
+- uv `>=0.11.11,<0.12`.
+- PostgreSQL 17 through Compose, or a compatible PostgreSQL 14+ instance.
 
-## Initial setup
+### Setup
 
 ```sh
 cp .env.example .env
@@ -51,126 +270,49 @@ pnpm install
 pnpm run python:sync
 ```
 
-Edit `.env` before starting infrastructure. `.env` is ignored by Git; never commit real credentials.
-
-## Environment configuration
-
-| Variable | Purpose | Local default |
-| --- | --- | --- |
-| `POSTGRES_USER` | PostgreSQL role created by Compose | `kairo` |
-| `POSTGRES_PASSWORD` | Password for that role | `change-me` |
-| `POSTGRES_DB` | Default database created by Compose | `kairo` |
-| `POSTGRES_PORT` | Host port bound to the container | `5432` |
-| `DATABASE_URL` | Control plane connection string | matches the defaults above |
-| `TEST_DATABASE_URL` | Integration test connection string | matches the defaults above |
-| `DATABASE_SCHEMA` | Optional runtime search path | unset |
-| `HOST` | Control-plane bind address | `127.0.0.1` |
-| `PORT` | Control-plane HTTP port | `3000` |
-| `SESSION_TTL_SECONDS` | Session lifetime | `604800` |
-| `LOG_LEVEL` | Control-plane log level | `info` |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Gemini credential; `GOOGLE_API_KEY` is the fallback | unset |
-| `ANTHROPIC_API_KEY` | Claude credential | unset |
-| `OPENAI_API_KEY` | OpenAI credential | unset |
-| `OPENAI_ORGANIZATION` | Optional OpenAI organization | unset |
-| `KAIRO_GEMINI_API_KEY_ENV`, `KAIRO_ANTHROPIC_API_KEY_ENV`, `KAIRO_OPENAI_API_KEY_ENV` | Override the environment variable name that holds a provider key | provider default |
-| `KAIRO_GEMINI_BASE_URL`, `KAIRO_ANTHROPIC_BASE_URL`, `KAIRO_OPENAI_BASE_URL`, `KAIRO_OLLAMA_BASE_URL` | Provider endpoints used by direct provider adapters | provider default or local Ollama |
-| `KAIRO_*_TIMEOUT_SECONDS`, `KAIRO_ANTHROPIC_MAX_TOKENS` | Provider request settings | 30 seconds, 1024 tokens |
-| `KAIRO_WORKER_*`, `KAIRO_CONTAINER_*` | Worker connection and execution-container settings; see `apps/worker/README.md` | documented defaults |
-
-Compose binds PostgreSQL only to `127.0.0.1`. If you change `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, or `POSTGRES_PORT`, update `DATABASE_URL` and `TEST_DATABASE_URL` to match.
-
-## Local environment commands
+Edit `.env` before starting services. `DATABASE_URL` is used by the control plane and `TEST_DATABASE_URL` by database-backed tests. If you will create organization provider connections, generate a deployment key for credential encryption:
 
 ```sh
-pnpm run dev:config
+openssl rand -base64 32
+```
+
+Set the result as `PROVIDER_ENCRYPTION_KEY`. Custom provider endpoints must also be included in `PROVIDER_BASE_URL_ALLOWLIST`. Never commit `.env` or real credentials.
+
+### Database and control plane
+
+```sh
 pnpm run dev:up
 pnpm run dev:health
-pnpm run dev:logs
-pnpm run dev:down
-```
-
-`dev:config` validates and prints the resolved Compose configuration. `dev:up` starts PostgreSQL with a persistent named volume. `dev:down` stops and removes the container but keeps the volume. `dev:images:build` rebuilds any available application images; no application images are defined yet, so it currently performs no build.
-
-## Database access
-
-```sh
-psql "$DATABASE_URL"
-pnpm --filter @kairo/control-plane db:studio
-```
-
-Migrations are not generated or applied during application startup:
-
-```sh
 pnpm run db:migrate
-pnpm --filter @kairo/control-plane db:generate
-pnpm --filter @kairo/control-plane db:check
+pnpm --filter @kairo/control-plane start
 ```
 
-`db:migrate` also verifies that the control plane can connect to the Compose database and produces a redacted connection-failure message when it cannot.
+`dev:up` starts PostgreSQL with a persistent named volume. Migrations are not applied during application startup, so `db:migrate` is a separate step. The API binds to `127.0.0.1:3000` by default.
 
-Database integration tests require `TEST_DATABASE_URL` and a role with `CREATEDB`. The tests create and drop disposable databases and do not use the persistent development volume.
+### Worker
 
-## Control-plane API
-
-After migrating, `pnpm --filter @kairo/control-plane start` serves the identity, access, agent management, and execution management API. Users register at `POST /v1/auth/register`, authenticate at `POST /v1/auth/login`, and use the returned bearer token for protected routes. Organizations are created at `POST /v1/organizations`; membership roles are owner, admin, and member. Agents are created and configured under `/v1/organizations/:organizationId/agents` with model, harness, tool permission, execution policy, and memory scope settings; credentials are never stored in agent configuration. Execution requests are created and inspected under `/v1/organizations/:organizationId/executions`, with requester/admin cancellation under the execution cancel route; cancellation requests are delivered to the assigned worker when one is connected. Organization admins configure Claude, Gemini, OpenAI, and Ollama connections under `/v1/organizations/:organizationId/providers`; credentials are encrypted with a deployment-configured key, never returned by the API, and validated through redacted connectivity and model-discovery routes. `GET /openapi.json` exposes the generated API contract, and `GET /health` checks the database connection. See `apps/control-plane/README.md` for the full route list.
-
-## Resetting local data
+Register a worker through `POST /v1/organizations/:organizationId/workers` and keep the one-time token from the response. Then connect the worker:
 
 ```sh
-pnpm run dev:db:reset
+KAIRO_WORKER_TOKEN=<worker-token> pnpm --filter @kairo/worker start
 ```
 
-This removes the PostgreSQL named volume and all local development data, then starts a fresh PostgreSQL container. Do not use it when you need to preserve local data.
+The worker connects to `ws://127.0.0.1:3000/v1/workers/connect` by default. For a rootless Podman socket, set `KAIRO_RUNTIME_SOCKET` as described in `apps/worker/README.md`.
 
-## Object storage
+### Standalone harness
 
-Local MinIO is not added in this phase. The current milestones have no runnable consumer of the S3-compatible storage interface, so adding it would introduce unused infrastructure. S3-compatible storage remains the architectural choice for artifacts and large files; an optional Compose profile can be added when that interface has an implementation to exercise.
-
-## Native harness
-
-The Python harness in `harness/kairo_harness` is independent of the control plane. Its ReAct loop, provider interface, tools boundary, and structured event emitter are usable directly from Python. Automated tests use the built-in mock provider and require neither Ollama nor network access:
-
-```sh
-pnpm run test:python
-```
-
-### Standalone execution interface
-
-`StandaloneHarness` is the lightweight caller-facing interface. It accepts an `ExecutionConfig`, an explicit provider or provider registry, optional tools, and an optional `EventSink`. `run()` returns a `StandaloneRunResult` containing the `ExecutionResult`, structured events, and convenience access to status, output, errors, and usage. Cancellation is returned as a `cancelled` result; timeouts and failures remain explicit `failed` results with their terminal reason and error information.
-
-```python
-import asyncio
-import uuid
-
-from kairo_harness import ExecutionConfig, ModelConfig, StandaloneHarness
-from kairo_harness.providers.mock import MockProvider
-from kairo_harness.domain import ModelResponse
-
-config = ExecutionConfig(
-    agent_id="local-agent",
-    execution_id=uuid.uuid4(),
-    task="Confirm that the harness is running.",
-    model=ModelConfig(provider="mock", model="mock-model"),
-)
-
-async def main() -> None:
-    provider = MockProvider([ModelResponse(content="Kairo harness is ready.")])
-    async with StandaloneHarness(provider=provider) as harness:
-        run = await harness.run(config)
-        print(run.status.value, run.output, run.usage.total_tokens)
-        for event in run.events:
-            print(event.type)
-
-asyncio.run(main())
-```
-
-The equivalent command-line interface requires no control-plane or worker process:
+The Python harness runs without the control plane or a worker. The mock provider requires no credentials or network access:
 
 ```sh
 uv run --project harness/kairo_harness python -m kairo_harness \
   --provider mock \
   --task "Confirm that the harness is running."
+```
 
+To use a local Ollama server:
+
+```sh
+KAIRO_OLLAMA_BASE_URL=http://127.0.0.1:11434 \
 uv run --project harness/kairo_harness python -m kairo_harness \
   --provider ollama \
   --model gemma3:270m \
@@ -178,104 +320,55 @@ uv run --project harness/kairo_harness python -m kairo_harness \
   --events
 ```
 
-The CLI uses `ProviderSettings.from_env()` for Gemini, Anthropic, OpenAI, and Ollama. `--provider mock` runs the built-in deterministic provider without credentials. `--events` prints the same versioned event envelopes exposed through the Python result. Structured events are redacted before emission and never include hidden model reasoning.
-
-Provider adapters use the official SDKs for Gemini, Claude, and OpenAI, and a direct HTTP adapter for Ollama. `ProviderSettings.from_env()` enables only providers whose credentials or endpoints are present. `ModelConfig` selects the provider and model; API keys stay in the environment and are never stored in model or agent configuration.
-
-Every adapter normalizes responses, native tool calls, tool results, token usage, finish reasons, model discovery, and retry-classified errors. Capability validation happens before a provider request, so unsupported streaming or tool use fails explicitly instead of producing a provider-specific error.
-
-### Local and container execution
-
-To exercise a real local model manually, keep using the existing smoke script, or use the CLI entrypoint with the same reachable Ollama endpoint:
-
-```sh
-KAIRO_OLLAMA_BASE_URL=http://127.0.0.1:11434 \
-KAIRO_OLLAMA_MODEL=gemma3:270m \
-uv run --project harness/kairo_harness python harness/kairo_harness/scripts/ollama_smoke.py
-
-KAIRO_OLLAMA_BASE_URL=http://127.0.0.1:11434 \
-uv run --project harness/kairo_harness python -m kairo_harness \
-  --provider ollama --model gemma3:270m --task "Reply with a short confirmation."
-```
-
-The lightweight base image is defined in `runtime/base/Dockerfile`. It installs only the harness runtime and shared contract schemas, runs as a non-root user, and has no credentials or worker services baked into the image:
+The base image provides the same entrypoint with a non-root runtime:
 
 ```sh
 docker build -f runtime/base/Dockerfile -t kairo-harness:local .
 
 docker run --rm kairo-harness:local \
   --provider mock --task "Confirm that the harness is running."
-
-docker run --rm \
-  -e KAIRO_OLLAMA_BASE_URL=http://host.docker.internal:11434 \
-  kairo-harness:local \
-  --provider ollama --model gemma3:270m --task "Reply with a short confirmation."
 ```
 
-`localhost` is only correct when the harness itself runs on the machine hosting Ollama. In a container or distributed deployment, configure a reachable host or gateway endpoint. The worker applies resource limits, network isolation, and workspace mounts when it launches an execution container; this image provides the harness entrypoint, but harness wiring inside the worker is milestone 6.4.
-
-## Execution worker
-
-`apps/worker` connects outbound to the control plane, claims durable jobs, and runs each job in an isolated Docker-compatible container. The worker validates assignments and leases, captures output and exit status, renews leases, handles cancellation, adopts containers after reconnection, and removes containers and workspaces that are no longer assigned.
-
-Execution containers run as a numeric non-root user with all capabilities dropped, `no-new-privileges`, a read-only root filesystem, a size-limited `/tmp`, no network access, and CPU, memory, PID, and duration limits. The only host filesystem mount is the per-job workspace at `/workspace`.
-
-```sh
-KAIRO_WORKER_TOKEN=<worker-token> pnpm --filter @kairo/worker start
-```
-
-The harness process is not launched inside the container yet; that integration is milestone 6.4. See `apps/worker/README.md` for configuration, the Podman socket setup, security details, tests, and current limitations.
-
-Model tool decisions must be native provider tool calls or the strictly validated JSON action format `{"type":"tool_call","tool_calls":[...]}`. Plain text is treated only as a final answer and is never executed.
-
-Model streaming is opt-in through `ModelConfig.stream_responses`, which defaults to `false`. The non-streaming execution path is unchanged. When streaming is enabled, the runner aggregates content, tool-call fragments, per-chunk usage deltas, and finish reasons before the normal decision-parsing and tool-execution pipeline. Provider adapters normalize cumulative provider counters into per-chunk deltas so the runner can sum usage without double-counting or undercounting. Stream events contain only operational metadata; raw model output and private reasoning are never emitted.
-
-Tools are registered through `ToolRegistry` with unique names, JSON Schema definitions, handlers, and required permissions. A runner receives an immutable registry snapshot and an immutable set of execution permissions; later registry changes or handler output cannot grant access to additional tools. Authorization and schema validation happen before handler invocation, and handler errors, invalid results, and timeouts become structured `ToolResult` errors that the ReAct loop observes. Emitted events use the shared versioned envelopes, redact sensitive fields, and do not include hidden reasoning or raw prompts.
-
-## Verification
+### Verification
 
 ```sh
 pnpm run workspaces
 pnpm run verify
 ```
 
-`verify` runs TypeScript type checking, Biome and Ruff formatting/lint checks, all Vitest tests, and the pytest contract tests. The control-plane Vitest suite requires `TEST_DATABASE_URL` and a running PostgreSQL instance. `packages/contracts/README.md` describes the shared contract system; `apps/control-plane/README.md` describes database setup and migrations.
+`verify` runs Biome checks, TypeScript type checking, all Vitest tests, Ruff formatting and lint checks, and the pytest suite. The control-plane database tests require `TEST_DATABASE_URL` and a PostgreSQL role with `CREATEDB`; they create and drop disposable databases.
 
-## Continuous integration
+## Documentation
 
-`.github/workflows/ci.yml` runs on pushes and pull requests targeting `main`, and can be started with workflow dispatch. It uses read-only `GITHUB_TOKEN` permissions and a disposable PostgreSQL 17 service container with non-production credentials.
+Start with the project and architecture documents:
 
-CI checks:
+- [`docs/PROJECT.md`](docs/PROJECT.md) — project identity, direction, and non-goals.
+- [`docs/PRODUCT.md`](docs/PRODUCT.md) — product scope, capabilities, and intended users.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — component boundaries, execution model, storage, and security architecture.
+- [`docs/SECURITY.md`](docs/SECURITY.md) — threat model and mandatory safeguards.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — implementation sequence and milestone boundaries.
+- [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) — functional and non-functional requirements.
+- [`docs/TECH_STACK.md`](docs/TECH_STACK.md) — technology decisions and explicit exclusions.
 
-- Pinned Node.js, pnpm through Corepack, frozen-lockfile installation, Biome checks, TypeScript typechecking, Vitest, and shared contract fixture validation.
-- Pinned Python, uv with the committed lockfile, Ruff lint and format checks, and pytest against the same shared contract fixtures.
-- PostgreSQL readiness, Drizzle migration consistency, migration application, and control-plane database integration tests through `TEST_DATABASE_URL`.
-- Repository-wide verification through `pnpm run verify`, plus `git diff --check`.
+Operational references:
 
-Equivalent local checks:
+- [`apps/control-plane/README.md`](apps/control-plane/README.md) — full route list, worker protocol, job coordination, and migrations.
+- [`apps/worker/README.md`](apps/worker/README.md) — worker configuration, container policy, tests, and limitations.
+- [`packages/contracts/README.md`](packages/contracts/README.md) — contract versioning and cross-language validation.
+- [`AGENTS.md`](AGENTS.md) — engineering instructions for contributors.
+
+## Contributing
+
+Kairo is licensed under the [Apache License 2.0](LICENSE). Contributions should follow [`AGENTS.md`](AGENTS.md), stay within the relevant component boundary, and include tests for changed behavior.
+
+Before opening a pull request, run the same checks as the [CI workflow](.github/workflows/ci.yml):
 
 ```sh
-corepack enable
 pnpm install --frozen-lockfile
 uv sync --locked --project harness/kairo_harness
-pnpm run dev:up
-export DATABASE_URL=postgresql://kairo:change-me@localhost:5432/kairo
-export TEST_DATABASE_URL=postgresql://kairo:change-me@localhost:5432/kairo
-until pg_isready -h 127.0.0.1 -p 5432 -U kairo -d kairo; do sleep 1; done
 pnpm --filter @kairo/control-plane db:check
 pnpm --filter @kairo/control-plane db:migrate
 pnpm run verify
-git diff --check
-pnpm run dev:down
 ```
 
-Use a local PostgreSQL 17 instance with equivalent credentials if Compose is unavailable. Phase 0.4 Compose startup, persistence, and health checks remain unverified on the current development host; CI uses a GitHub Actions service container and does not claim those Compose checks passed.
-
-## Troubleshooting
-
-- **`docker: command not found` or Compose plugin missing:** install Docker Engine with Compose v2 or enable a compatible Compose provider before using the `dev:*` scripts.
-- **Port 5432 already in use:** set `POSTGRES_PORT` to another host port and update both connection strings in `.env`.
-- **Authentication failed:** confirm `POSTGRES_USER` and `POSTGRES_PASSWORD` match the credentials embedded in `DATABASE_URL`.
-- **Health check never becomes healthy:** inspect `pnpm run dev:logs` and `pnpm run dev:health`; verify the image can start and the data volume is writable.
-- **Connection succeeds but tables are missing:** run `pnpm run db:migrate`.
-- **Need a clean local database:** use `pnpm run dev:db:reset` only after confirming local data can be discarded.
+Database-backed checks require a running PostgreSQL instance, `DATABASE_URL`, and `TEST_DATABASE_URL`. Do not commit local databases, `.env` files, generated secrets, or temporary execution artifacts.
