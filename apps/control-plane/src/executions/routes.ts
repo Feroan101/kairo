@@ -5,10 +5,12 @@ import { createOrganizationRoleHook, getAuthenticationContext } from "../identit
 import { OrganizationIdParamsSchema } from "../identity/schemas.ts";
 import { getJobForExecution } from "../jobs/service.ts";
 import type { WorkerConnectionManager } from "../workers/manager.ts";
+import { listExecutionEvents } from "./events.ts";
 import {
   CancelExecutionBodySchema,
   CreateExecutionBodySchema,
   ExecutionErrorResponseSchema as ErrorResponseSchema,
+  ExecutionEventListResponseSchema,
   ExecutionListResponseSchema,
   ExecutionParamsSchema,
   ExecutionSchema,
@@ -136,6 +138,49 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
         throw notFound("Execution not found");
       }
       return executionResponse(execution);
+    },
+  );
+
+  app.get(
+    "/v1/organizations/:organizationId/executions/:executionId/events",
+    {
+      preHandler: createOrganizationRoleHook(database, "member"),
+      schema: {
+        tags: ["Executions"],
+        summary: "List execution events",
+        operationId: "listExecutionEvents",
+        params: ExecutionParamsSchema,
+        response: {
+          200: ExecutionEventListResponseSchema,
+          400: ErrorResponseSchema,
+          401: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+          500: ErrorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      const execution = await getExecution(
+        database,
+        request.params.organizationId,
+        request.params.executionId,
+      );
+      if (!execution) {
+        throw notFound("Execution not found");
+      }
+      const events = await listExecutionEvents(
+        database,
+        request.params.organizationId,
+        request.params.executionId,
+      );
+      return {
+        events: events.map((event) => ({
+          ...event,
+          occurredAt: event.occurredAt.toISOString(),
+          receivedAt: event.receivedAt.toISOString(),
+        })),
+      };
     },
   );
 

@@ -35,6 +35,7 @@ function config(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
     pollIntervalMs: 10,
     outputTailBytes: 4_096,
     network: "none",
+    credentialInjection: false,
     maxConcurrentExecutions: 4,
     leaseRenewIntervalMs: 1_000,
     reconcileDelayMs: 10_000,
@@ -129,6 +130,68 @@ describe("WorkerAgent", () => {
     await waitFor(() => transport.last("worker.job.completed") !== undefined);
 
     expect(transport.last("worker.job.completed")?.payload.jobId).toBe(IDS.job);
+  });
+
+  it("retains execution events until acknowledged and retries after reconnect", async () => {
+    await startAgent();
+    await launchClaimedJob();
+    const event = {
+      eventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      type: "execution.started",
+      schemaVersion: "1.0.0" as const,
+      occurredAt: new Date().toISOString(),
+      correlationId: IDS.execution,
+      source: { component: "kairo-harness", instanceId: IDS.execution },
+      payload: { jobId: IDS.job },
+    };
+
+    agent.handleExecutionEvent(IDS.job, event);
+    agent.handleExecutionEvent(IDS.job, event);
+
+    expect(transport.types().filter((type) => type === "worker.execution.event")).toHaveLength(1);
+
+    transport.emitClose({ code: 1006, reason: "network unavailable", willReconnect: true });
+    transport.emit(registeredMessage());
+
+    expect(transport.types().filter((type) => type === "worker.execution.event")).toHaveLength(2);
+
+    transport.emit(
+      message("worker.execution.event.ack", {
+        jobId: IDS.job,
+        leaseId: IDS.lease,
+        eventId: event.eventId,
+      }),
+    );
+    transport.emitClose({ code: 1006, reason: "network unavailable", willReconnect: true });
+    transport.emit(registeredMessage());
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(transport.types().filter((type) => type === "worker.execution.event")).toHaveLength(2);
+  });
+
+  it("keeps execution events when a send fails and flushes them after reconnect", async () => {
+    await startAgent();
+    await launchClaimedJob();
+    const event = {
+      eventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      type: "execution.started",
+      schemaVersion: "1.0.0" as const,
+      occurredAt: new Date().toISOString(),
+      correlationId: IDS.execution,
+      source: { component: "kairo-harness", instanceId: IDS.execution },
+      payload: { jobId: IDS.job },
+    };
+
+    transport.sendEnabled = false;
+    agent.handleExecutionEvent(IDS.job, event);
+
+    expect(transport.types().filter((type) => type === "worker.execution.event")).toHaveLength(0);
+
+    transport.sendEnabled = true;
+    transport.emitClose({ code: 1006, reason: "network unavailable", willReconnect: true });
+    transport.emit(registeredMessage());
+
+    expect(transport.types().filter((type) => type === "worker.execution.event")).toHaveLength(1);
   });
 
   it("stops the container and reports cancellation", async () => {
@@ -238,7 +301,7 @@ describe("WorkerAgent", () => {
     await waitFor(() => transport.last("worker.job.running") !== undefined);
     transport.emitClose({ code: 1006, reason: "network unavailable", willReconnect: true });
 
-    await waitFor(() => runtime.stopCalls.length > 0, 3_000);
+    await waitFor(() => runtime.stopCalls.length > 0 && runtime.containers.size === 0, 3_000);
 
     expect(runtime.containers.size).toBe(0);
   });

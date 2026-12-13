@@ -236,13 +236,15 @@ Additional provider adapters follow the same interface.
 
 Harness process launch and event forwarding inside the execution container are delivered in 6.4.
 
-#### 6.4 Harness integration
+#### 6.4 Harness integration (complete)
 
 - Define the worker-to-harness communication protocol.
 - Launch harness instances inside execution containers.
 - Stream execution events to the worker.
 - Forward events to the control plane.
 - Handle process termination and container failures.
+
+Execution event delivery is acknowledged by the control plane and retried across worker reconnects. Execution containers remain restricted to `NetworkMode: none`; external model provider reachability is a remaining limitation until network policy is delivered.
 
 #### 6.5 Execution environments
 

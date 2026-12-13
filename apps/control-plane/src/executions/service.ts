@@ -8,6 +8,7 @@ import { getOrganizationForUser, recordAuditEvent } from "../identity/service.ts
 import { type JobRequirements, JobRequirementsSchema } from "../jobs/requirements.ts";
 import { DEFAULT_JOB_MAX_ATTEMPTS, requestJobCancellation } from "../jobs/service.ts";
 import { assertExecutionCancellationAccess } from "./authorization.ts";
+import { normalizeHarnessExecution } from "./harness.ts";
 import {
   ACTIVE_EXECUTION_STATUSES,
   assertValidExecutionTransition,
@@ -95,6 +96,7 @@ export async function createExecution(
   if (agent.status !== "active") {
     throw new HttpError(409, "AGENT_NOT_ACTIVE", "Agent is not active");
   }
+  normalizeHarnessExecution(agent.configuration);
 
   const task = input.task.trim();
   if (!task) {

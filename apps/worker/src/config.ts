@@ -30,6 +30,7 @@ export interface WorkerConfig {
   pollIntervalMs: number;
   outputTailBytes: number;
   network: "none";
+  credentialInjection: boolean;
   maxConcurrentExecutions: number;
   leaseRenewIntervalMs: number;
   reconcileDelayMs: number;
@@ -97,6 +98,20 @@ function readNumber(
     fail(variable, `must be between ${minimum} and ${maximum}`);
   }
   return value;
+}
+
+function readBoolean(env: NodeJS.ProcessEnv, variable: string, fallback: boolean): boolean {
+  const raw = env[variable]?.trim();
+  if (!raw) {
+    return fallback;
+  }
+  if (raw === "true") {
+    return true;
+  }
+  if (raw === "false") {
+    return false;
+  }
+  return fail(variable, "must be true or false");
 }
 
 function parseJsonArray(env: NodeJS.ProcessEnv, variable: string): string[] | undefined {
@@ -267,7 +282,11 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     runtime: runtimeConnection(env),
     runtimeName: readString(env, "KAIRO_WORKER_RUNTIME_NAME", "docker"),
     runtimeImage,
-    containerCommand: parseJsonArray(env, "KAIRO_CONTAINER_COMMAND") ?? ["sleep", "infinity"],
+    containerCommand: parseJsonArray(env, "KAIRO_CONTAINER_COMMAND") ?? [
+      "python",
+      "-m",
+      "kairo_harness",
+    ],
     containerUser: defaultContainerUser(env),
     workspaceRoot,
     cpuCores: readNumber(env, "KAIRO_CONTAINER_CPU_CORES", 1, 0.1, 64),
@@ -290,6 +309,7 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
       1_048_576,
     ),
     network: validateNetwork(readString(env, "KAIRO_CONTAINER_NETWORK", "none")),
+    credentialInjection: readBoolean(env, "KAIRO_ALLOW_CONTAINER_CREDENTIALS", false),
     maxConcurrentExecutions: readInteger(
       env,
       "KAIRO_WORKER_MAX_CONCURRENT_EXECUTIONS",

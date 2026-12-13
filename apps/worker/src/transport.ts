@@ -77,8 +77,16 @@ export class WebSocketTransport implements ControlPlaneTransport {
       );
       return false;
     }
-    this.socket.send(JSON.stringify(message));
-    return true;
+    try {
+      this.socket.send(JSON.stringify(message));
+      return true;
+    } catch (error) {
+      this.options.logger.warn(
+        { err: error, type: message.type },
+        "Failed to send worker message over the control-plane connection",
+      );
+      return false;
+    }
   }
 
   close(code = WORKER_CLOSE_CODES.shutdown, reason = "worker shutting down"): void {

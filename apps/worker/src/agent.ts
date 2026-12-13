@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type HarnessEventEnvelope,
   WORKER_CLOSE_CODES,
   WORKER_MESSAGE_TYPES,
   WORKER_SCHEMA_VERSION,
@@ -20,6 +21,12 @@ interface ActiveJob {
   assignment: WorkerJobAssignment;
   launching: boolean;
   cancelling: boolean;
+}
+
+interface ExecutionEventDelivery {
+  leaseId: string;
+  pending: Map<string, HarnessEventEnvelope>;
+  sent: Set<string>;
 }
 
 export interface WorkerAgentOptions {
@@ -57,6 +64,14 @@ function failureCode(error: unknown): string {
   return "CONTAINER_OPERATION_FAILED";
 }
 
+function harnessFailureCode(code: string | undefined): string {
+  const normalized = code
+    ?.toUpperCase()
+    .replace(/[^A-Z0-9_]/g, "_")
+    .slice(0, 64);
+  return normalized && /^[A-Z]/.test(normalized) ? normalized : "HARNESS_FAILURE";
+}
+
 function isRetryable(error: unknown): boolean {
   return error instanceof RuntimeError ? error.retryable : true;
 }
@@ -82,6 +97,7 @@ export class WorkerAgent {
   private readonly containers: ContainerManager;
   private readonly logger: TransportLogger;
   private readonly active = new Map<string, ActiveJob>();
+  private readonly executionEventDeliveries = new Map<string, ExecutionEventDelivery>();
   private readonly pendingClaims = new Map<string, NodeJS.Timeout>();
   private readonly deferredAvailable = new Set<string>();
   private readonly stopped: Promise<void>;
@@ -143,6 +159,7 @@ export class WorkerAgent {
       }
     }
     this.active.clear();
+    this.executionEventDeliveries.clear();
     await this.containers.close();
     await this.transport.stop();
     this.resolveStopped?.();
@@ -192,6 +209,9 @@ export class WorkerAgent {
           this.handleRegistered(message);
           return;
         case WORKER_MESSAGE_TYPES.heartbeatAck:
+          return;
+        case WORKER_MESSAGE_TYPES.executionEventAck:
+          this.handleExecutionEventAck(message.payload);
           return;
         case WORKER_MESSAGE_TYPES.error:
           await this.handleError(message.payload);
@@ -246,6 +266,10 @@ export class WorkerAgent {
     this.armHeartbeat(message.payload.heartbeatIntervalSeconds);
     this.armLeaseRenewal();
     this.scheduleReconciliation();
+    for (const delivery of this.executionEventDeliveries.values()) {
+      delivery.sent.clear();
+    }
+    this.flushAllExecutionEvents();
     void this.sendHeartbeat();
   }
 
@@ -313,6 +337,7 @@ export class WorkerAgent {
     let existing = this.active.get(assignment.jobId);
     if (existing && existing.assignment.attempt !== assignment.attempt) {
       this.active.delete(assignment.jobId);
+      this.clearExecutionEventDelivery(assignment.jobId);
       try {
         await this.containers.stop(assignment.jobId, "orphan", this.workerId ?? "", {
           emit: false,
@@ -331,6 +356,10 @@ export class WorkerAgent {
       existing = undefined;
     }
     if (existing) {
+      const delivery = this.executionEventDeliveries.get(assignment.jobId);
+      if (delivery && delivery.leaseId !== assignment.leaseId) {
+        this.clearExecutionEventDelivery(assignment.jobId);
+      }
       existing.assignment = assignment;
       if (assignment.status === "claimed") {
         this.sendAccepted(assignment);
@@ -354,6 +383,10 @@ export class WorkerAgent {
       return;
     }
 
+    const staleDelivery = this.executionEventDeliveries.get(assignment.jobId);
+    if (staleDelivery && staleDelivery.leaseId !== assignment.leaseId) {
+      this.clearExecutionEventDelivery(assignment.jobId);
+    }
     const active: ActiveJob = {
       assignment,
       launching: true,
@@ -489,6 +522,7 @@ export class WorkerAgent {
     if (payload.status !== "queued" && !isTerminalStatus(payload.status)) {
       return;
     }
+    this.clearExecutionEventDelivery(payload.jobId);
     try {
       await this.containers.stop(payload.jobId, "cancelled", this.workerId ?? "", {
         emit: false,
@@ -568,6 +602,80 @@ export class WorkerAgent {
     this.drainDeferredAvailable();
   }
 
+  handleExecutionEvent(jobId: string, event: HarnessEventEnvelope): void {
+    const active = this.active.get(jobId);
+    if (!active) {
+      return;
+    }
+    let delivery = this.executionEventDeliveries.get(jobId);
+    if (delivery && delivery.leaseId !== active.assignment.leaseId) {
+      this.executionEventDeliveries.delete(jobId);
+      delivery = undefined;
+    }
+    if (!delivery) {
+      delivery = {
+        leaseId: active.assignment.leaseId,
+        pending: new Map(),
+        sent: new Set(),
+      };
+      this.executionEventDeliveries.set(jobId, delivery);
+    }
+    if (delivery.pending.has(event.eventId)) {
+      this.flushExecutionEvents(jobId);
+      return;
+    }
+    delivery.pending.set(event.eventId, event);
+    this.flushExecutionEvents(jobId);
+  }
+
+  private handleExecutionEventAck(
+    payload: Extract<WorkerServerMessage, { type: "worker.execution.event.ack" }>["payload"],
+  ): void {
+    const delivery = this.executionEventDeliveries.get(payload.jobId);
+    if (!delivery || delivery.leaseId !== payload.leaseId) {
+      return;
+    }
+    this.containers.acknowledgeEvent(payload.jobId, payload.eventId);
+    delivery.pending.delete(payload.eventId);
+    delivery.sent.delete(payload.eventId);
+    if (delivery.pending.size === 0) {
+      this.executionEventDeliveries.delete(payload.jobId);
+    }
+  }
+
+  private flushExecutionEvents(jobId: string): void {
+    const delivery = this.executionEventDeliveries.get(jobId);
+    if (!delivery) {
+      return;
+    }
+    for (const [eventId, event] of delivery.pending) {
+      if (delivery.sent.has(eventId)) {
+        continue;
+      }
+      const sent = this.transport.send(
+        workerMessage(WORKER_MESSAGE_TYPES.executionEvent, {
+          jobId,
+          leaseId: delivery.leaseId,
+          event,
+        }),
+      );
+      if (!sent) {
+        return;
+      }
+      delivery.sent.add(eventId);
+    }
+  }
+
+  private flushAllExecutionEvents(): void {
+    for (const jobId of this.executionEventDeliveries.keys()) {
+      this.flushExecutionEvents(jobId);
+    }
+  }
+
+  private clearExecutionEventDelivery(jobId: string): void {
+    this.executionEventDeliveries.delete(jobId);
+  }
+
   private reportContainerExit(exit: ContainerExit, assignment: WorkerJobAssignment): void {
     if (exit.reason === "cancelled" || exit.reason === "shutdown" || exit.reason === "orphan") {
       return;
@@ -584,6 +692,21 @@ export class WorkerAgent {
         "Execution exceeded its memory limit",
         true,
       );
+      return;
+    }
+    if (exit.result) {
+      if (exit.result.status === "completed") {
+        this.sendCompleted(assignment);
+      } else if (exit.result.status === "cancelled") {
+        this.sendCancelled(assignment, exit.result.terminalReason ?? "execution cancelled");
+      } else {
+        this.sendFailed(
+          assignment,
+          harnessFailureCode(exit.result.error?.code),
+          failureReason(exit.result.error?.message ?? "Harness execution failed"),
+          exit.result.error?.retryable ?? true,
+        );
+      }
       return;
     }
     if (exit.state.exitCode === 0) {
@@ -623,6 +746,10 @@ export class WorkerAgent {
       return;
     }
     if (payload.jobId && isLeaseLossCode(payload.code)) {
+      const delivery = this.executionEventDeliveries.get(payload.jobId);
+      if (delivery && (!payload.leaseId || delivery.leaseId === payload.leaseId)) {
+        this.clearExecutionEventDelivery(payload.jobId);
+      }
       const active = this.active.get(payload.jobId);
       if (active && (!payload.leaseId || active.assignment.leaseId === payload.leaseId)) {
         try {
@@ -644,6 +771,9 @@ export class WorkerAgent {
 
   private async handleClose(info: TransportCloseInfo): Promise<void> {
     this.registered = false;
+    for (const delivery of this.executionEventDeliveries.values()) {
+      delivery.sent.clear();
+    }
     this.clearHeartbeat();
     this.clearReconciliation();
     this.clearPendingClaims();
@@ -677,6 +807,7 @@ export class WorkerAgent {
       }
     }
     this.active.clear();
+    this.executionEventDeliveries.clear();
     await this.containers.close();
     if (workerId) {
       try {
@@ -718,6 +849,7 @@ export class WorkerAgent {
     const capabilities: WorkerCapabilities = {
       runtime: this.config.runtimeName,
       maxConcurrentExecutions: this.config.maxConcurrentExecutions,
+      credentialInjection: this.config.credentialInjection,
       labels: { ...this.config.labels },
     };
     if (this.runtimeInfo) {

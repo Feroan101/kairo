@@ -1,4 +1,9 @@
 import { type Static, type TSchema, Type } from "@sinclair/typebox";
+import {
+  HarnessEventEnvelopeSchema,
+  HarnessExecutionSpecSchema,
+  HarnessProviderCredentialSchema,
+} from "./harness-execution.js";
 import { JobRequirementsSchema } from "./job-requirements.js";
 
 export const WORKER_SCHEMA_VERSION = "1.0.0";
@@ -27,6 +32,7 @@ export const WorkerCapabilitiesSchema = Type.Object(
     cpuCount: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
     memoryBytes: Type.Optional(Type.Integer({ minimum: 0, maximum: 1_099_511_627_776 })),
     maxConcurrentExecutions: Type.Optional(Type.Integer({ minimum: 1, maximum: 10_000 })),
+    credentialInjection: Type.Optional(Type.Boolean()),
     labels: Type.Optional(
       Type.Record(
         Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }),
@@ -96,6 +102,15 @@ const WorkerJobCancelledPayloadSchema = Type.Object(
   { additionalProperties: false, description: "Job cancellation report." },
 );
 
+const WorkerExecutionEventPayloadSchema = Type.Object(
+  {
+    jobId: Type.String({ pattern: UUID_PATTERN }),
+    leaseId: Type.String({ pattern: UUID_PATTERN }),
+    event: HarnessEventEnvelopeSchema,
+  },
+  { additionalProperties: false, description: "Structured event emitted by the harness." },
+);
+
 function workerJobMessageSchema<TType extends string>(
   type: TType,
   payload: ReturnType<typeof Type.Object>,
@@ -140,6 +155,10 @@ export const WorkerJobCancelledMessageSchema = workerJobMessageSchema(
   "worker.job.cancelled",
   WorkerJobCancelledPayloadSchema,
 );
+export const WorkerExecutionEventMessageSchema = workerJobMessageSchema(
+  "worker.execution.event",
+  WorkerExecutionEventPayloadSchema,
+);
 
 export type WorkerJobClaimMessage = Static<typeof WorkerJobClaimMessageSchema>;
 export type WorkerJobRenewMessage = Static<typeof WorkerJobRenewMessageSchema>;
@@ -148,6 +167,7 @@ export type WorkerJobRunningMessage = Static<typeof WorkerJobRunningMessageSchem
 export type WorkerJobCompletedMessage = Static<typeof WorkerJobCompletedMessageSchema>;
 export type WorkerJobFailedMessage = Static<typeof WorkerJobFailedMessageSchema>;
 export type WorkerJobCancelledMessage = Static<typeof WorkerJobCancelledMessageSchema>;
+export type WorkerExecutionEventMessage = Static<typeof WorkerExecutionEventMessageSchema>;
 
 export type WorkerInboundMessage =
   | WorkerHeartbeatMessage
@@ -157,7 +177,8 @@ export type WorkerInboundMessage =
   | WorkerJobRunningMessage
   | WorkerJobCompletedMessage
   | WorkerJobFailedMessage
-  | WorkerJobCancelledMessage;
+  | WorkerJobCancelledMessage
+  | WorkerExecutionEventMessage;
 
 const NullableStringSchema = Type.Union([Type.String(), Type.Null()]);
 export const WorkerJobAssignmentSchema = Type.Object(
@@ -176,6 +197,8 @@ export const WorkerJobAssignmentSchema = Type.Object(
     requiredCapabilities: JobRequirementsSchema,
     cancellationRequestedAt: Type.Union([Type.String({ pattern: TIMESTAMP_PATTERN }), Type.Null()]),
     cancellationReason: NullableStringSchema,
+    execution: Type.Optional(HarnessExecutionSpecSchema),
+    providerCredential: Type.Optional(Type.Union([HarnessProviderCredentialSchema, Type.Null()])),
   },
   { additionalProperties: false, description: "Active job assignment delivered to a worker." },
 );
@@ -296,6 +319,18 @@ export const WorkerHeartbeatAckMessageSchema = serverMessageSchema(
   ),
 );
 
+export const WorkerExecutionEventAckMessageSchema = serverMessageSchema(
+  "worker.execution.event.ack",
+  Type.Object(
+    {
+      jobId: Type.String({ pattern: UUID_PATTERN }),
+      leaseId: Type.String({ pattern: UUID_PATTERN }),
+      eventId: Type.String({ pattern: UUID_PATTERN }),
+    },
+    { additionalProperties: false },
+  ),
+);
+
 export const WorkerErrorMessageSchema = serverMessageSchema(
   "worker.error",
   Type.Object(
@@ -319,6 +354,7 @@ export const WorkerServerMessageSchema = Type.Union([
   WorkerJobRenewedMessageSchema,
   WorkerJobUpdatedMessageSchema,
   WorkerJobCancelMessageSchema,
+  WorkerExecutionEventAckMessageSchema,
 ]);
 
 export type WorkerJobAvailableMessage = Static<typeof WorkerJobAvailableMessageSchema>;
@@ -327,6 +363,7 @@ export type WorkerJobClaimedMessage = Static<typeof WorkerJobClaimedMessageSchem
 export type WorkerJobRenewedMessage = Static<typeof WorkerJobRenewedMessageSchema>;
 export type WorkerJobUpdatedMessage = Static<typeof WorkerJobUpdatedMessageSchema>;
 export type WorkerJobCancelMessage = Static<typeof WorkerJobCancelMessageSchema>;
+export type WorkerExecutionEventAckMessage = Static<typeof WorkerExecutionEventAckMessageSchema>;
 export type WorkerRegisteredMessage = Static<typeof WorkerRegisteredMessageSchema>;
 export type WorkerHeartbeatAckMessage = Static<typeof WorkerHeartbeatAckMessageSchema>;
 export type WorkerErrorMessage = Static<typeof WorkerErrorMessageSchema>;
@@ -355,6 +392,8 @@ export const WORKER_MESSAGE_TYPES = {
   jobCompleted: "worker.job.completed",
   jobFailed: "worker.job.failed",
   jobCancelled: "worker.job.cancelled",
+  executionEvent: "worker.execution.event",
+  executionEventAck: "worker.execution.event.ack",
   jobAvailable: "worker.job.available",
   jobAssigned: "worker.job.assigned",
   jobClaimed: "worker.job.claimed",

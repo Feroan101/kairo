@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket, { type RawData } from "ws";
 import { createApp } from "../src/app.ts";
+import { jobs } from "../src/db/schema.ts";
 import { validAgentConfiguration } from "./helpers/agent-configuration.ts";
 import { createTestDatabase, type TestDatabase } from "./helpers/database.ts";
 
@@ -242,9 +244,13 @@ function nextMessage(socket: WebSocket): Promise<ServerMessage> {
       cleanup();
       resolve(JSON.parse(data.toString()) as ServerMessage);
     };
-    const onClose = (code: number) => {
+    const onClose = (code: number, reason: Buffer) => {
       cleanup();
-      reject(new Error(`Worker socket closed before a message arrived (code ${code})`));
+      reject(
+        new Error(
+          `Worker socket closed before a message arrived (code ${code}, reason ${reason.toString("utf8")})`,
+        ),
+      );
     };
 
     socket.once("message", onMessage);
@@ -284,6 +290,18 @@ function sendJobMessage(socket: WebSocket, type: string, payload: Record<string,
   );
 }
 
+function executionEvent(executionId: string, jobId: string): Record<string, unknown> {
+  return {
+    eventId: randomUUID(),
+    type: "execution.started",
+    schemaVersion: "1.0.0",
+    occurredAt: new Date().toISOString(),
+    correlationId: executionId,
+    source: { component: "kairo-harness", instanceId: executionId },
+    payload: { jobId },
+  };
+}
+
 describe("job WebSocket coordination", () => {
   it("dispatches, restores, renews, completes, and cancels jobs", async () => {
     const owner = await setupUser("job-ws-owner");
@@ -306,10 +324,24 @@ describe("job WebSocket coordination", () => {
 
     const claimed = nextMessage(socket);
     sendJobMessage(socket, "worker.job.claim", { jobId });
-    const claimMessage = await claimed;
+    let claimMessage = await claimed;
+    while (claimMessage.type === "worker.job.available") {
+      claimMessage = await nextMessage(socket);
+    }
     expect(claimMessage).toMatchObject({
       type: "worker.job.claimed",
-      payload: { jobId, executionId: execution.id, status: "claimed", attempt: 1 },
+      payload: {
+        jobId,
+        executionId: execution.id,
+        status: "claimed",
+        attempt: 1,
+        execution: {
+          model: { provider: "openai", model: "gpt-5", streamResponses: true },
+          grantedPermissions: ["filesystem.read"],
+          policy: { maxIterations: 8, maxModelRequests: 8, maxToolCalls: 4 },
+        },
+        providerCredential: null,
+      },
     });
     const leaseId = claimMessage.payload.leaseId;
     if (typeof leaseId !== "string") throw new Error("Expected a job lease");
@@ -339,11 +371,51 @@ describe("job WebSocket coordination", () => {
       },
     });
 
+    const event = {
+      eventId: randomUUID(),
+      type: "execution.started",
+      schemaVersion: "1.0.0",
+      occurredAt: new Date().toISOString(),
+      correlationId: execution.id,
+      source: { component: "kairo-harness", instanceId: execution.id },
+      payload: { taskId: jobId },
+    };
+    const firstAck = nextMessage(reconnected);
+    sendJobMessage(reconnected, "worker.execution.event", { jobId, leaseId, event });
+    expect(await firstAck).toMatchObject({
+      type: "worker.execution.event.ack",
+      payload: { jobId, leaseId, eventId: event.eventId },
+    });
+
+    const duplicateAck = nextMessage(reconnected);
+    sendJobMessage(reconnected, "worker.execution.event", { jobId, leaseId, event });
+    expect(await duplicateAck).toMatchObject({
+      type: "worker.execution.event.ack",
+      payload: { jobId, leaseId, eventId: event.eventId },
+    });
+
     const renewed = nextMessage(reconnected);
     sendJobMessage(reconnected, "worker.job.renew", { jobId, leaseId });
     expect(await renewed).toMatchObject({
       type: "worker.job.renewed",
       payload: { jobId, leaseId },
+    });
+
+    const events = await server().inject({
+      method: "GET",
+      url: `/v1/organizations/${organization.id}/executions/${execution.id}/events`,
+      headers: auth(owner.token),
+    });
+    expect(events.statusCode).toBe(200);
+    expect(events.json()).toMatchObject({
+      events: [
+        {
+          eventId: event.eventId,
+          type: "execution.started",
+          correlationId: execution.id,
+          source: { component: "kairo-harness", instanceId: execution.id },
+        },
+      ],
     });
 
     const completed = nextMessage(reconnected);
@@ -369,7 +441,10 @@ describe("job WebSocket coordination", () => {
 
     const secondClaim = nextMessage(reconnected);
     sendJobMessage(reconnected, "worker.job.claim", { jobId: secondJobId });
-    const secondClaimMessage = await secondClaim;
+    let secondClaimMessage = await secondClaim;
+    while (secondClaimMessage.type === "worker.job.available") {
+      secondClaimMessage = await nextMessage(reconnected);
+    }
     const secondLeaseId = secondClaimMessage.payload.leaseId;
     if (typeof secondLeaseId !== "string") throw new Error("Expected a second lease");
 
@@ -435,6 +510,105 @@ describe("job WebSocket coordination", () => {
       },
     });
 
+    socket.close(1000, "done");
+  });
+
+  it("rejects execution events for an expired lease", async () => {
+    const owner = await setupUser("job-ws-expired-event");
+    const organization = await createOrganization(owner.token);
+    const agent = await createAgent(owner.token, organization.id);
+    const worker = await registerWorker(owner.token, organization.id);
+
+    const socket = await connect(worker.token);
+    expect((await nextMessage(socket)).type).toBe("worker.registered");
+
+    const available = nextMessage(socket);
+    const execution = await createExecution(owner.token, organization.id, agent.id);
+    const availableMessage = await available;
+    const jobId = availableMessage.payload.jobId;
+    if (typeof jobId !== "string") throw new Error("Expected a job id");
+
+    const claimed = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.claim", { jobId });
+    let claim = await claimed;
+    while (claim.type === "worker.job.available") {
+      claim = await nextMessage(socket);
+    }
+    const leaseId = claim.payload.leaseId;
+    if (typeof leaseId !== "string") throw new Error("Expected a job lease");
+
+    const expiredAt = new Date(Date.now() - 60_000);
+    await testDatabase?.database.db
+      .update(jobs)
+      .set({ claimedAt: new Date(expiredAt.getTime() - 60_000), leaseExpiresAt: expiredAt })
+      .where(eq(jobs.id, jobId));
+
+    const error = nextMessage(socket);
+    sendJobMessage(socket, "worker.execution.event", {
+      jobId,
+      leaseId,
+      event: executionEvent(execution.id, jobId),
+    });
+    expect(await error).toMatchObject({
+      type: "worker.error",
+      payload: { code: "LEASE_EXPIRED", jobId, leaseId },
+    });
+
+    const events = await server().inject({
+      method: "GET",
+      url: `/v1/organizations/${organization.id}/executions/${execution.id}/events`,
+      headers: auth(owner.token),
+    });
+    expect(events.json()).toMatchObject({ events: [] });
+    socket.close(1000, "done");
+  });
+
+  it("rejects execution events for an inactive job", async () => {
+    const owner = await setupUser("job-ws-inactive-event");
+    const organization = await createOrganization(owner.token);
+    const agent = await createAgent(owner.token, organization.id);
+    const worker = await registerWorker(owner.token, organization.id);
+
+    const socket = await connect(worker.token);
+    expect((await nextMessage(socket)).type).toBe("worker.registered");
+
+    const available = nextMessage(socket);
+    const execution = await createExecution(owner.token, organization.id, agent.id);
+    const availableMessage = await available;
+    const jobId = availableMessage.payload.jobId;
+    if (typeof jobId !== "string") throw new Error("Expected a job id");
+
+    const claimed = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.claim", { jobId });
+    let claim = await claimed;
+    while (claim.type === "worker.job.available") {
+      claim = await nextMessage(socket);
+    }
+    const leaseId = claim.payload.leaseId;
+    if (typeof leaseId !== "string") throw new Error("Expected a job lease");
+
+    await testDatabase?.database.db
+      .update(jobs)
+      .set({ status: "completed", finishedAt: new Date() })
+      .where(eq(jobs.id, jobId));
+
+    const error = nextMessage(socket);
+    sendJobMessage(socket, "worker.execution.event", {
+      jobId,
+      leaseId,
+      event: executionEvent(execution.id, jobId),
+    });
+    expect(await error).toMatchObject({
+      type: "worker.error",
+      payload: { code: "JOB_NOT_ACTIVE", jobId, leaseId },
+    });
+
+    const events = await server().inject({
+      method: "GET",
+      url: `/v1/organizations/${organization.id}/executions/${execution.id}/events`,
+      headers: auth(owner.token),
+    });
+    expect(events.json()).toMatchObject({ events: [] });
     socket.close(1000, "done");
   });
 

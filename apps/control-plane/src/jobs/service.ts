@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { WorkerCapabilities } from "@kairo/contracts";
 import { and, count, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import type { Database } from "../db/client.ts";
-import { executions, jobs, workers } from "../db/schema.ts";
+import { agents, executions, jobs, workers } from "../db/schema.ts";
 import { HttpError, notFound } from "../errors.ts";
 import {
   EXECUTION_TRANSITION_AUDIT_ACTIONS,
@@ -56,6 +57,8 @@ export interface JobAssignment {
   job: JobSummary;
   task: string;
   correlationId: string | null;
+  agentConfiguration: AgentConfiguration;
+  credentialInjectionAllowed: boolean;
 }
 
 export interface JobExecutionContext {
@@ -407,9 +410,11 @@ export async function claimJob(
         job: jobs,
         task: executions.task,
         correlationId: executions.correlationId,
+        agentConfiguration: agents.configuration,
       })
       .from(jobs)
       .innerJoin(executions, eq(jobs.executionId, executions.id))
+      .innerJoin(agents, eq(jobs.agentId, agents.id))
       .where(and(...conditions))
       .orderBy(jobs.createdAt)
       .for("update", { of: jobs, skipLocked: true })
@@ -454,6 +459,8 @@ export async function claimJob(
         job: summarize(updated),
         task: candidate.task,
         correlationId: candidate.correlationId,
+        agentConfiguration: candidate.agentConfiguration,
+        credentialInjectionAllowed: worker.capabilities.credentialInjection === true,
       },
       row: updated,
       executionTransition,
@@ -953,10 +960,21 @@ export async function listActiveJobsForWorker(
   input: { workerId: string; organizationId: string; now?: Date | undefined },
 ): Promise<JobAssignment[]> {
   const now = input.now ?? new Date();
+  const [worker] = await database.db
+    .select({ capabilities: workers.capabilities })
+    .from(workers)
+    .where(and(eq(workers.id, input.workerId), eq(workers.organizationId, input.organizationId)))
+    .limit(1);
   const rows = await database.db
-    .select({ job: jobs, task: executions.task, correlationId: executions.correlationId })
+    .select({
+      job: jobs,
+      task: executions.task,
+      correlationId: executions.correlationId,
+      agentConfiguration: agents.configuration,
+    })
     .from(jobs)
     .innerJoin(executions, eq(jobs.executionId, executions.id))
+    .innerJoin(agents, eq(jobs.agentId, agents.id))
     .where(
       and(
         eq(jobs.organizationId, input.organizationId),
@@ -971,5 +989,7 @@ export async function listActiveJobsForWorker(
     job: summarize(row.job),
     task: row.task,
     correlationId: row.correlationId,
+    agentConfiguration: row.agentConfiguration,
+    credentialInjectionAllowed: worker?.capabilities.credentialInjection === true,
   }));
 }

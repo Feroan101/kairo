@@ -27,6 +27,7 @@ async function main(): Promise<void> {
     config,
     logger,
     onExit: (exit) => agent?.handleContainerExit(exit),
+    onEvent: (jobId, event) => agent?.handleExecutionEvent(jobId, event),
   });
   const transport = new WebSocketTransport({
     url: config.controlPlaneUrl,

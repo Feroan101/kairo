@@ -1,8 +1,9 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type ContainerExit, ContainerManager } from "../src/container-manager.ts";
+import { harnessFiles } from "../src/harness.ts";
 import type { ContainerSpec } from "../src/runtime/types.ts";
 import { WorkspaceManager } from "../src/workspace.ts";
 import { assignment, FakeRuntime, IDS, silentLogger, waitFor } from "./support.ts";
@@ -19,6 +20,7 @@ const managerConfig = {
   containerCommand: ["sleep", "60"],
   containerUser: { uid: 20_001, gid: 20_001 },
   network: "none" as const,
+  credentialInjection: false,
 };
 
 function specFor(jobId: string, workspacePath: string, attempt: number): ContainerSpec {
@@ -175,6 +177,47 @@ describe("ContainerManager", () => {
 
     expect(exits[0]?.reason).toBe("timeout");
     expect(exits[0]?.timedOut).toBe(true);
+  });
+
+  it("retains read events until the control plane acknowledges them", async () => {
+    const delivered: Array<{ jobId: string; eventId: string }> = [];
+    manager = new ContainerManager({
+      backend: runtime,
+      workspace,
+      config: managerConfig,
+      logger: silentLogger,
+      onExit: (exit) => exits.push(exit),
+      onEvent: (jobId, event) => delivered.push({ jobId, eventId: event.eventId }),
+    });
+    const result = await manager.ensure(assignment(), IDS.worker, { allowCreate: true });
+    const workspacePath = result.kind === "running" ? result.workspacePath : "";
+    const files = harnessFiles(workspacePath);
+    const eventId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const event = {
+      eventId,
+      type: "execution.started",
+      schemaVersion: "1.0.0",
+      occurredAt: new Date().toISOString(),
+      correlationId: IDS.execution,
+      source: { component: "kairo-harness", instanceId: IDS.execution },
+      payload: { jobId: IDS.job },
+    };
+
+    await writeFile(files.hostEvents, `${JSON.stringify(event)}\n${JSON.stringify(event)}\n`);
+    await waitFor(() => delivered.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(delivered).toEqual([{ jobId: IDS.job, eventId }]);
+
+    manager.acknowledgeEvent(IDS.job, eventId);
+    const secondEvent = {
+      ...event,
+      eventId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    };
+    await writeFile(files.hostEvents, `${JSON.stringify(secondEvent)}\n`, { flag: "a" });
+
+    await waitFor(() => delivered.length === 2);
+    expect(delivered[1]?.eventId).toBe(secondEvent.eventId);
   });
 
   it("removes containers and workspaces that are no longer assigned", async () => {

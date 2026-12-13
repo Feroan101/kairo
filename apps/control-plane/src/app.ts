@@ -57,6 +57,11 @@ export async function createApp(
     heartbeatTimeoutSeconds: options.workerHeartbeatTimeoutSeconds,
     staleCheckIntervalMs: options.workerStaleCheckIntervalMs,
     jobLeaseDurationSeconds: options.jobLeaseDurationSeconds,
+    providerRuntime: {
+      encryptionKey: serverConfig.providerEncryptionKey,
+      trustedBaseUrls: new Set(serverConfig.providerBaseUrlAllowlist ?? []),
+      fetchImpl: options.providerFetch,
+    },
     logger: app.log,
   });
   app.addHook("onClose", async () => {

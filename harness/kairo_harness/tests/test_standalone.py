@@ -179,7 +179,7 @@ def test_container_definition_is_minimal_and_non_root() -> None:
     content = dockerfile.read_text(encoding="utf-8")
 
     assert "USER kairo" in content
-    assert 'ENTRYPOINT ["python", "-m", "kairo_harness"]' in content
+    assert 'CMD ["python", "-m", "kairo_harness"' in content
     assert "--no-dev" in content
     assert "packages/contracts/schemas" in content
 

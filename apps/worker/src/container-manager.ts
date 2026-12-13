@@ -1,5 +1,17 @@
-import type { WorkerJobAssignment } from "@kairo/contracts";
+import type {
+  HarnessEventEnvelope,
+  HarnessExecutionResult,
+  WorkerJobAssignment,
+} from "@kairo/contracts";
 import type { WorkerConfig } from "./config.ts";
+import {
+  harnessCommand,
+  harnessEnvironment,
+  harnessFiles,
+  prepareHarnessExecution,
+  readHarnessEvents,
+  readHarnessResult,
+} from "./harness.ts";
 import { errorMessage, RuntimeError } from "./runtime/errors.ts";
 import type {
   ContainerSpec,
@@ -24,6 +36,7 @@ export interface ContainerExit {
   logs: RuntimeContainerLogs;
   reason: ContainerStopReason | "exited";
   timedOut: boolean;
+  result?: HarnessExecutionResult | undefined;
 }
 
 export type EnsureContainerResult =
@@ -51,6 +64,10 @@ interface ManagedEntry {
   startedAtMs: number;
   deadlineTimer: NodeJS.Timeout;
   stopping: boolean;
+  eventOffset: number;
+  scanOffset: number;
+  pendingEvents: Map<string, { endOffset: number; acknowledged: boolean }>;
+  finishing?: Promise<ContainerExit>;
 }
 
 export interface ContainerManagerOptions {
@@ -69,9 +86,11 @@ export interface ContainerManagerOptions {
     | "containerCommand"
     | "containerUser"
     | "network"
+    | "credentialInjection"
   >;
   logger: ContainerLogger;
   onExit?: (exit: ContainerExit) => void;
+  onEvent?: (jobId: string, event: HarnessEventEnvelope) => void;
 }
 
 const MANAGED_LABEL = "kairo.managed";
@@ -99,6 +118,7 @@ export class ContainerManager {
   private readonly config: ContainerManagerOptions["config"];
   private readonly logger: ContainerLogger;
   private readonly onExit: ((exit: ContainerExit) => void) | undefined;
+  private readonly onEvent: ((jobId: string, event: HarnessEventEnvelope) => void) | undefined;
   private readonly entries = new Map<string, ManagedEntry>();
   private readonly pending = new Set<string>();
   private closed = false;
@@ -109,6 +129,7 @@ export class ContainerManager {
     this.config = options.config;
     this.logger = options.logger;
     this.onExit = options.onExit;
+    this.onEvent = options.onEvent;
   }
 
   async ensure(
@@ -212,6 +233,11 @@ export class ContainerManager {
       let state: RuntimeContainerState;
       let createdContainerId: string | undefined;
       try {
+        await prepareHarnessExecution({
+          workspacePath,
+          assignment,
+          containerUser: this.config.containerUser,
+        });
         const spec = this.buildSpec(assignment, workerId, workspacePath);
         state = await this.backend.create(spec);
         createdContainerId = state.id;
@@ -275,6 +301,9 @@ export class ContainerManager {
       startedAtMs: startedAtMilliseconds(state, Date.now()),
       deadlineTimer: setTimeout(() => undefined, 1),
       stopping: true,
+      eventOffset: 0,
+      scanOffset: 0,
+      pendingEvents: new Map(),
     } satisfies ManagedEntry;
     clearTimeout(entry.deadlineTimer);
     return this.finish(entry, state, reason, options.emit);
@@ -334,6 +363,9 @@ export class ContainerManager {
           startedAtMs: startedAtMilliseconds(state, Date.now()),
           deadlineTimer: setTimeout(() => undefined, 1),
           stopping: true,
+          eventOffset: 0,
+          scanOffset: 0,
+          pendingEvents: new Map(),
         } satisfies ManagedEntry;
         clearTimeout(entry.deadlineTimer);
         await this.finish(entry, state, "orphan", false);
@@ -382,8 +414,15 @@ export class ContainerManager {
       agentId: assignment.agentId,
       workerId,
       image: this.config.runtimeImage,
-      command: this.config.containerCommand,
-      environment: {},
+      command: harnessCommand(
+        this.config.containerCommand,
+        harnessFiles(workspacePath),
+        assignment,
+      ),
+      environment: harnessEnvironment(
+        assignment.providerCredential,
+        this.config.credentialInjection,
+      ),
       user: `${this.config.containerUser.uid}:${this.config.containerUser.gid}`,
       workspace: {
         hostPath: workspacePath,
@@ -430,6 +469,9 @@ export class ContainerManager {
       startedAtMs,
       deadlineTimer: setTimeout(() => undefined, 1),
       stopping: false,
+      eventOffset: 0,
+      scanOffset: 0,
+      pendingEvents: new Map(),
     };
   }
 
@@ -457,6 +499,10 @@ export class ContainerManager {
   private async monitor(entry: ManagedEntry): Promise<void> {
     while (!this.closed && this.entries.get(entry.jobId) === entry && !entry.stopping) {
       await delay(this.config.pollIntervalMs);
+      if (this.entries.get(entry.jobId) !== entry || entry.stopping) {
+        return;
+      }
+      await this.drainEvents(entry);
       if (this.entries.get(entry.jobId) !== entry || entry.stopping) {
         return;
       }
@@ -501,6 +547,20 @@ export class ContainerManager {
     reason: ContainerStopReason | "exited",
     emit: boolean,
   ): Promise<ContainerExit> {
+    if (entry.finishing) {
+      return entry.finishing;
+    }
+    const finishing = this.performFinish(entry, state, reason, emit);
+    entry.finishing = finishing;
+    return finishing;
+  }
+
+  private async performFinish(
+    entry: ManagedEntry,
+    state: RuntimeContainerState,
+    reason: ContainerStopReason | "exited",
+    emit: boolean,
+  ): Promise<ContainerExit> {
     clearTimeout(entry.deadlineTimer);
     let finalState = state;
     let stopped = true;
@@ -530,6 +590,8 @@ export class ContainerManager {
       }
     }
 
+    await this.drainEvents(entry);
+    const result = await this.safeHarnessResult(entry);
     const logs = await this.safeLogs(entry.containerId);
     if (stopped) {
       try {
@@ -552,6 +614,7 @@ export class ContainerManager {
       logs,
       reason,
       timedOut: reason === "timeout",
+      result,
     };
     this.logContainer(entry, entry.containerId, "container.exited", {
       exitCode: finalState.exitCode,
@@ -564,6 +627,69 @@ export class ContainerManager {
       this.onExit?.(exit);
     }
     return exit;
+  }
+
+  acknowledgeEvent(jobId: string, eventId: string): void {
+    const entry = this.entries.get(jobId);
+    if (!entry) {
+      return;
+    }
+    const pending = entry.pendingEvents.get(eventId);
+    if (!pending) {
+      return;
+    }
+    pending.acknowledged = true;
+    for (const [pendingId, record] of entry.pendingEvents) {
+      if (!record.acknowledged) {
+        break;
+      }
+      entry.pendingEvents.delete(pendingId);
+      entry.eventOffset = record.endOffset;
+    }
+  }
+
+  private async drainEvents(entry: ManagedEntry): Promise<void> {
+    try {
+      const files = harnessFiles(entry.workspacePath);
+      const batch = await readHarnessEvents(files.hostEvents, entry.scanOffset);
+      entry.scanOffset = batch.offset;
+      if (batch.invalid > 0) {
+        this.logger.warn(
+          { jobId: entry.jobId, invalid: batch.invalid },
+          "Skipped malformed harness execution events",
+        );
+      }
+      for (const record of batch.events) {
+        const eventId = record.event.eventId;
+        if (entry.pendingEvents.has(eventId)) {
+          continue;
+        }
+        entry.pendingEvents.set(eventId, {
+          endOffset: record.endOffset,
+          acknowledged: false,
+        });
+        this.onEvent?.(entry.jobId, record.event);
+      }
+    } catch (error) {
+      this.logger.warn(
+        { err: error, jobId: entry.jobId },
+        "Failed to read harness execution events",
+      );
+    }
+  }
+
+  private async safeHarnessResult(
+    entry: ManagedEntry,
+  ): Promise<HarnessExecutionResult | undefined> {
+    try {
+      return await readHarnessResult(harnessFiles(entry.workspacePath).hostResult);
+    } catch (error) {
+      this.logger.warn(
+        { err: error, jobId: entry.jobId },
+        "Failed to read the harness execution result",
+      );
+      return undefined;
+    }
   }
 
   private async findByJob(

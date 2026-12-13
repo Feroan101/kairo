@@ -7,10 +7,26 @@ describe("loadWorkerConfig", () => {
 
     expect(config.controlPlaneUrl).toBe("ws://127.0.0.1:3000/v1/workers/connect");
     expect(config.runtimeImage).toBe("kairo-harness:local");
-    expect(config.containerCommand).toEqual(["sleep", "infinity"]);
+    expect(config.containerCommand).toEqual(["python", "-m", "kairo_harness"]);
     expect(config.containerUser.uid).not.toBe(0);
     expect(config.containerUser.gid).not.toBe(0);
     expect(config.network).toBe("none");
+    expect(config.credentialInjection).toBe(false);
+  });
+
+  it("only enables container credentials when explicitly allowed", () => {
+    expect(
+      loadWorkerConfig({
+        KAIRO_WORKER_TOKEN: "token",
+        KAIRO_ALLOW_CONTAINER_CREDENTIALS: "true",
+      }).credentialInjection,
+    ).toBe(true);
+    expect(() =>
+      loadWorkerConfig({
+        KAIRO_WORKER_TOKEN: "token",
+        KAIRO_ALLOW_CONTAINER_CREDENTIALS: "yes",
+      }),
+    ).toThrow(/KAIRO_ALLOW_CONTAINER_CREDENTIALS/);
   });
 
   it("requires a worker token", () => {

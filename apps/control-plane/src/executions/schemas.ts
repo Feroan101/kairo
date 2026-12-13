@@ -65,3 +65,29 @@ export const ExecutionListResponseSchema = Type.Object(
 );
 
 export const ExecutionErrorResponseSchema = ErrorResponseSchema;
+
+export const ExecutionEventSchema = Type.Object(
+  {
+    eventId: UuidSchema,
+    type: Type.String({ minLength: 1, maxLength: 100 }),
+    schemaVersion: Type.String({ minLength: 1, maxLength: 20 }),
+    occurredAt: Type.String(),
+    correlationId: NullableUuidSchema,
+    causationId: NullableUuidSchema,
+    source: Type.Object(
+      {
+        component: Type.String({ minLength: 1 }),
+        instanceId: NullableStringSchema,
+      },
+      { additionalProperties: false },
+    ),
+    payload: Type.Record(Type.String(), Type.Unknown()),
+    receivedAt: Type.String(),
+  },
+  { additionalProperties: false, description: "Structured execution event." },
+);
+
+export const ExecutionEventListResponseSchema = Type.Object(
+  { events: Type.Array(ExecutionEventSchema) },
+  { additionalProperties: false, description: "Execution events in occurrence order." },
+);

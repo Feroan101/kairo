@@ -20,6 +20,7 @@ export const schemas = {
 export type MessageEnvelope = FromSchema<typeof MessageEnvelopeSchema>;
 export type EventEnvelope = FromSchema<typeof EventEnvelopeSchema>;
 
+export * from "./harness-execution.js";
 export * from "./job-requirements.js";
 export * from "./worker-protocol.js";
 

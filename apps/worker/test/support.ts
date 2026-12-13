@@ -52,6 +52,23 @@ export function assignment(overrides: Partial<WorkerJobAssignment> = {}): Worker
     requiredCapabilities: {},
     cancellationRequestedAt: null,
     cancellationReason: null,
+    execution: {
+      systemInstructions: null,
+      model: {
+        provider: "openai",
+        model: "gpt-test",
+        timeoutSeconds: 30,
+        streamResponses: false,
+      },
+      grantedPermissions: [],
+      policy: {
+        maxIterations: 8,
+        maxModelRequests: 8,
+        maxToolCalls: 0,
+        timeoutSeconds: 120,
+      },
+    },
+    providerCredential: null,
     ...overrides,
   };
 }
@@ -249,6 +266,7 @@ export class FakeTransport implements ControlPlaneTransport {
   readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
   started = false;
   stopped = false;
+  sendEnabled = true;
   private messageHandler: ((text: string) => void) | undefined;
   private closeHandler: ((info: TransportCloseInfo) => void) | undefined;
 
@@ -257,6 +275,9 @@ export class FakeTransport implements ControlPlaneTransport {
   }
 
   send(messageValue: WorkerInboundMessage): boolean {
+    if (!this.sendEnabled) {
+      return false;
+    }
     this.sent.push(messageValue);
     return true;
   }

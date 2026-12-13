@@ -1,3 +1,4 @@
+import type { HarnessProviderCredential } from "@kairo/contracts";
 import { and, count, eq, ne, notInArray, sql } from "drizzle-orm";
 import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import type { Database } from "../db/client.ts";
@@ -703,4 +704,29 @@ export async function assertAgentModelSelection(
   ) {
     throw validationError("Selected model does not support tool calls");
   }
+}
+
+export async function resolveExecutionProvider(
+  database: Database,
+  runtime: ProviderRuntime,
+  input: { organizationId: string; configuration: AgentConfiguration },
+): Promise<HarnessProviderCredential | undefined> {
+  const providerConnectionId = input.configuration.providerConnectionId;
+  if (!providerConnectionId) {
+    return undefined;
+  }
+
+  const row = await getProviderRow(database, input.organizationId, providerConnectionId);
+  if (row?.status !== "active") {
+    throw validationError("Selected provider connection is unavailable");
+  }
+  if (row.type !== input.configuration.modelProvider) {
+    throw validationError("Selected provider connection does not match the model provider");
+  }
+
+  return {
+    provider: row.type,
+    ...(row.baseUrl ? { baseUrl: row.baseUrl } : {}),
+    ...(requiresCredential(row.type) ? { apiKey: requestedCredential(row, runtime) } : {}),
+  };
 }
