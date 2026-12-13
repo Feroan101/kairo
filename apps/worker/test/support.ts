@@ -266,6 +266,7 @@ export class FakeTransport implements ControlPlaneTransport {
   readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
   started = false;
   stopped = false;
+  sendEnabled = true;
   private messageHandler: ((text: string) => void) | undefined;
   private closeHandler: ((info: TransportCloseInfo) => void) | undefined;
 
@@ -274,6 +275,9 @@ export class FakeTransport implements ControlPlaneTransport {
   }
 
   send(messageValue: WorkerInboundMessage): boolean {
+    if (!this.sendEnabled) {
+      return false;
+    }
     this.sent.push(messageValue);
     return true;
   }

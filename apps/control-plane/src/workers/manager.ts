@@ -78,6 +78,7 @@ interface ActiveConnection {
   lastHeartbeatAt: number;
   ready: Promise<void>;
   replacedExisting: boolean;
+  messageQueue: Promise<void>;
 }
 
 function serverMessage<T extends WorkerServerMessage["type"]>(
@@ -247,6 +248,7 @@ export class WorkerConnectionManager {
       lastHeartbeatAt: Date.now(),
       ready,
       replacedExisting: previous !== undefined,
+      messageQueue: Promise.resolve(),
     };
 
     this.connections.set(worker.id, connection);
@@ -255,10 +257,12 @@ export class WorkerConnectionManager {
     }
 
     socket.on("message", (data) => {
-      void this.processMessage(connection, data).catch((error: unknown) => {
-        this.logger.error({ err: error, workerId: worker.id }, "Worker message handling failed");
-        this.closeSocket(connection, WORKER_CLOSE_CODES.internalError, "internal error");
-      });
+      connection.messageQueue = connection.messageQueue
+        .then(() => this.processMessage(connection, data))
+        .catch((error: unknown) => {
+          this.logger.error({ err: error, workerId: worker.id }, "Worker message handling failed");
+          this.closeSocket(connection, WORKER_CLOSE_CODES.internalError, "internal error");
+        });
     });
     socket.on("close", () => {
       void this.handleClose(connection);
@@ -640,6 +644,14 @@ export class WorkerConnectionManager {
       leaseId: message.payload.leaseId,
       event: validated.value,
     });
+    this.send(
+      connection,
+      serverMessage(WORKER_MESSAGE_TYPES.executionEventAck, {
+        jobId: message.payload.jobId,
+        leaseId: message.payload.leaseId,
+        eventId: validated.value.eventId,
+      }),
+    );
   }
 
   private sendJobUpdated(connection: ActiveConnection, job: JobSummary): void {

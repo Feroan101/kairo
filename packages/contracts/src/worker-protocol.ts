@@ -319,6 +319,18 @@ export const WorkerHeartbeatAckMessageSchema = serverMessageSchema(
   ),
 );
 
+export const WorkerExecutionEventAckMessageSchema = serverMessageSchema(
+  "worker.execution.event.ack",
+  Type.Object(
+    {
+      jobId: Type.String({ pattern: UUID_PATTERN }),
+      leaseId: Type.String({ pattern: UUID_PATTERN }),
+      eventId: Type.String({ pattern: UUID_PATTERN }),
+    },
+    { additionalProperties: false },
+  ),
+);
+
 export const WorkerErrorMessageSchema = serverMessageSchema(
   "worker.error",
   Type.Object(
@@ -342,6 +354,7 @@ export const WorkerServerMessageSchema = Type.Union([
   WorkerJobRenewedMessageSchema,
   WorkerJobUpdatedMessageSchema,
   WorkerJobCancelMessageSchema,
+  WorkerExecutionEventAckMessageSchema,
 ]);
 
 export type WorkerJobAvailableMessage = Static<typeof WorkerJobAvailableMessageSchema>;
@@ -350,6 +363,7 @@ export type WorkerJobClaimedMessage = Static<typeof WorkerJobClaimedMessageSchem
 export type WorkerJobRenewedMessage = Static<typeof WorkerJobRenewedMessageSchema>;
 export type WorkerJobUpdatedMessage = Static<typeof WorkerJobUpdatedMessageSchema>;
 export type WorkerJobCancelMessage = Static<typeof WorkerJobCancelMessageSchema>;
+export type WorkerExecutionEventAckMessage = Static<typeof WorkerExecutionEventAckMessageSchema>;
 export type WorkerRegisteredMessage = Static<typeof WorkerRegisteredMessageSchema>;
 export type WorkerHeartbeatAckMessage = Static<typeof WorkerHeartbeatAckMessageSchema>;
 export type WorkerErrorMessage = Static<typeof WorkerErrorMessageSchema>;
@@ -379,6 +393,7 @@ export const WORKER_MESSAGE_TYPES = {
   jobFailed: "worker.job.failed",
   jobCancelled: "worker.job.cancelled",
   executionEvent: "worker.execution.event",
+  executionEventAck: "worker.execution.event.ack",
   jobAvailable: "worker.job.available",
   jobAssigned: "worker.job.assigned",
   jobClaimed: "worker.job.claimed",

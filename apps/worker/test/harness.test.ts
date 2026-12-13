@@ -91,14 +91,15 @@ describe("worker harness integration", () => {
     await writeFile(files.hostEvents, payload.slice(0, payload.length - 20));
     const initial = await readHarnessEvents(files.hostEvents, 0);
     expect(initial.events).toHaveLength(1);
-    expect(initial.events[0]?.eventId).toBe(first.eventId);
+    expect(initial.events[0]?.event.eventId).toBe(first.eventId);
     expect(initial.offset).toBeGreaterThan(0);
 
     await writeFile(files.hostEvents, payload);
     const rest = await readHarnessEvents(files.hostEvents, initial.offset);
     expect(rest.events).toHaveLength(1);
-    expect(rest.events[0]?.eventId).toBe(second.eventId);
+    expect(rest.events[0]?.event.eventId).toBe(second.eventId);
     expect(rest.invalid).toBe(0);
+    expect(rest.events[0]?.endOffset).toBe(Buffer.byteLength(payload));
   });
 
   it("reads a terminal harness result", async () => {

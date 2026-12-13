@@ -66,7 +66,7 @@ Each execution container is created with:
 
 Containers are labeled with the job, execution, organization, agent, worker, attempt, and management schema version. The worker uses those labels to adopt containers after reconnection and to remove containers that are no longer assigned to it. An execution attempt mismatch replaces the stale container and workspace.
 
-Harness input is written to `/workspace/.kairo/execution.json`; events are appended to `/workspace/.kairo/events.jsonl`; the terminal result is written to `/workspace/.kairo/result.json`. The worker drains events before removing the container so the final events and result are not lost.
+Harness input is written to `/workspace/.kairo/execution.json`; events are appended to `/workspace/.kairo/events.jsonl`; the terminal result is written to `/workspace/.kairo/result.json`. The worker drains events before removing the container so the final events and result are not lost. Read events remain queued until the control plane acknowledges their persistence; unacknowledged events are resent with their original event IDs after a reconnect.
 
 On cancel, timeout, shutdown, natural exit, and orphan reconciliation, the worker stops and removes the container and cleans up its workspace. If a container cannot be removed, the workspace is retained rather than deleting data that may still be mounted.
 

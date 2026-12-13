@@ -65,6 +65,8 @@ interface ManagedEntry {
   deadlineTimer: NodeJS.Timeout;
   stopping: boolean;
   eventOffset: number;
+  scanOffset: number;
+  pendingEvents: Map<string, { endOffset: number; acknowledged: boolean }>;
   finishing?: Promise<ContainerExit>;
 }
 
@@ -300,6 +302,8 @@ export class ContainerManager {
       deadlineTimer: setTimeout(() => undefined, 1),
       stopping: true,
       eventOffset: 0,
+      scanOffset: 0,
+      pendingEvents: new Map(),
     } satisfies ManagedEntry;
     clearTimeout(entry.deadlineTimer);
     return this.finish(entry, state, reason, options.emit);
@@ -360,6 +364,8 @@ export class ContainerManager {
           deadlineTimer: setTimeout(() => undefined, 1),
           stopping: true,
           eventOffset: 0,
+          scanOffset: 0,
+          pendingEvents: new Map(),
         } satisfies ManagedEntry;
         clearTimeout(entry.deadlineTimer);
         await this.finish(entry, state, "orphan", false);
@@ -464,6 +470,8 @@ export class ContainerManager {
       deadlineTimer: setTimeout(() => undefined, 1),
       stopping: false,
       eventOffset: 0,
+      scanOffset: 0,
+      pendingEvents: new Map(),
     };
   }
 
@@ -621,19 +629,46 @@ export class ContainerManager {
     return exit;
   }
 
+  acknowledgeEvent(jobId: string, eventId: string): void {
+    const entry = this.entries.get(jobId);
+    if (!entry) {
+      return;
+    }
+    const pending = entry.pendingEvents.get(eventId);
+    if (!pending) {
+      return;
+    }
+    pending.acknowledged = true;
+    for (const [pendingId, record] of entry.pendingEvents) {
+      if (!record.acknowledged) {
+        break;
+      }
+      entry.pendingEvents.delete(pendingId);
+      entry.eventOffset = record.endOffset;
+    }
+  }
+
   private async drainEvents(entry: ManagedEntry): Promise<void> {
     try {
       const files = harnessFiles(entry.workspacePath);
-      const batch = await readHarnessEvents(files.hostEvents, entry.eventOffset);
-      entry.eventOffset = batch.offset;
+      const batch = await readHarnessEvents(files.hostEvents, entry.scanOffset);
+      entry.scanOffset = batch.offset;
       if (batch.invalid > 0) {
         this.logger.warn(
           { jobId: entry.jobId, invalid: batch.invalid },
           "Skipped malformed harness execution events",
         );
       }
-      for (const event of batch.events) {
-        this.onEvent?.(entry.jobId, event);
+      for (const record of batch.events) {
+        const eventId = record.event.eventId;
+        if (entry.pendingEvents.has(eventId)) {
+          continue;
+        }
+        entry.pendingEvents.set(eventId, {
+          endOffset: record.endOffset,
+          acknowledged: false,
+        });
+        this.onEvent?.(entry.jobId, record.event);
       }
     } catch (error) {
       this.logger.warn(

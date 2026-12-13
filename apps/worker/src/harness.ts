@@ -135,8 +135,13 @@ export function harnessEnvironment(
   return environment;
 }
 
+export interface HarnessEventRecord {
+  event: HarnessEventEnvelope;
+  endOffset: number;
+}
+
 export interface HarnessEventReadResult {
-  events: HarnessEventEnvelope[];
+  events: HarnessEventRecord[];
   offset: number;
   invalid: number;
 }
@@ -171,18 +176,24 @@ export async function readHarnessEvents(
     const region = buffer.subarray(0, bytesRead);
     const lastNewline = region.lastIndexOf(0x0a);
     const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
-    const events: HarnessEventEnvelope[] = [];
+    const events: HarnessEventRecord[] = [];
     let invalid = 0;
+    let lineStart = 0;
 
-    for (const line of region.subarray(0, completeEnd).toString("utf8").split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) {
+    for (let index = 0; index < completeEnd; index += 1) {
+      if (region[index] !== 0x0a) {
+        continue;
+      }
+      const line = region.subarray(lineStart, index).toString("utf8").trim();
+      const endOffset = start + index + 1;
+      lineStart = index + 1;
+      if (!line) {
         continue;
       }
       try {
-        const parsed: unknown = JSON.parse(trimmed);
+        const parsed: unknown = JSON.parse(line);
         if (Value.Check(HarnessEventEnvelopeSchema, parsed)) {
-          events.push(parsed);
+          events.push({ event: parsed, endOffset });
         } else {
           invalid += 1;
         }
@@ -197,7 +208,7 @@ export async function readHarnessEvents(
       try {
         const parsed: unknown = JSON.parse(trailing);
         if (Value.Check(HarnessEventEnvelopeSchema, parsed)) {
-          events.push(parsed);
+          events.push({ event: parsed, endOffset: start + bytesRead });
           consumed = bytesRead;
         }
       } catch {
