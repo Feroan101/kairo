@@ -262,6 +262,7 @@ Credentials are high-value assets and must never be treated as ordinary agent co
 - Credentials must be provided only to components that require them.
 - The control plane must not expose raw provider credentials to arbitrary agent workloads.
 - Credentials must not be injected into execution containers by default.
+- A worker may opt in to container credential injection explicitly. The control plane must advertise and honor that capability, deliver credentials only over the authenticated worker channel, inject them only as temporary environment variables, and never persist or log them.
 - Tool integrations must use controlled credential access mechanisms.
 - Execution-specific credentials must be short-lived or narrowly scoped where supported.
 - Credentials must be removed when their authorized operation or execution ends.

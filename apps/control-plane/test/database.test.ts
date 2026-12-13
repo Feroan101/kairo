@@ -114,6 +114,7 @@ describe("PostgreSQL database foundation", () => {
     expect(tables.map((row) => row.table_name)).toEqual([
       "agents",
       "audit_events",
+      "execution_events",
       "executions",
       "jobs",
       "organization_memberships",

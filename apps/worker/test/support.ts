@@ -52,6 +52,23 @@ export function assignment(overrides: Partial<WorkerJobAssignment> = {}): Worker
     requiredCapabilities: {},
     cancellationRequestedAt: null,
     cancellationReason: null,
+    execution: {
+      systemInstructions: null,
+      model: {
+        provider: "openai",
+        model: "gpt-test",
+        timeoutSeconds: 30,
+        streamResponses: false,
+      },
+      grantedPermissions: [],
+      policy: {
+        maxIterations: 8,
+        maxModelRequests: 8,
+        maxToolCalls: 0,
+        timeoutSeconds: 120,
+      },
+    },
+    providerCredential: null,
     ...overrides,
   };
 }

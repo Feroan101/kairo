@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
+  validateEventEnvelope,
   WORKER_CLOSE_CODES,
   WORKER_HEARTBEAT_INTERVAL_SECONDS,
   WORKER_HEARTBEAT_TIMEOUT_SECONDS,
   WORKER_MESSAGE_TYPES,
   WORKER_SCHEMA_VERSION,
   WORKER_STALE_CHECK_INTERVAL_MS,
+  WorkerExecutionEventMessageSchema,
   type WorkerHeartbeatMessage,
   WorkerHeartbeatMessageSchema,
   WorkerJobAcceptedMessageSchema,
@@ -22,6 +24,8 @@ import { Value } from "@sinclair/typebox/value";
 import type { RawData, WebSocket } from "ws";
 import type { Database } from "../db/client.ts";
 import { HttpError } from "../errors.ts";
+import { recordExecutionEvent } from "../executions/events.ts";
+import { normalizeHarnessExecution } from "../executions/harness.ts";
 import { recordAuditEvent } from "../identity/service.ts";
 import {
   claimJob,
@@ -34,6 +38,7 @@ import {
   renewJobLease,
   reportJobStatus,
 } from "../jobs/service.ts";
+import { type ProviderRuntime, resolveExecutionProvider } from "../providers/service.ts";
 import type { WorkerIdentity } from "./authentication.ts";
 import {
   markStaleWorkersOffline,
@@ -62,6 +67,7 @@ export interface WorkerConnectionManagerOptions {
   heartbeatTimeoutSeconds?: number;
   staleCheckIntervalMs?: number;
   jobLeaseDurationSeconds?: number;
+  providerRuntime?: ProviderRuntime;
   logger?: WorkerLogger;
 }
 
@@ -87,7 +93,9 @@ function serverMessage<T extends WorkerServerMessage["type"]>(
   } as WorkerServerMessage;
 }
 
-function assignmentPayload(assignment: JobAssignment): WorkerJobAssignment {
+function assignmentPayloadBase(
+  assignment: JobAssignment,
+): Omit<WorkerJobAssignment, "execution" | "providerCredential"> {
   const job = assignment.job;
   if (!job.leaseId || !job.leaseExpiresAt) {
     throw new Error("Active job assignments require a lease");
@@ -149,6 +157,7 @@ export class WorkerConnectionManager {
   private readonly heartbeatIntervalSeconds: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly jobLeaseDurationSeconds: number | undefined;
+  private readonly providerRuntime: ProviderRuntime | undefined;
   private readonly logger: WorkerLogger;
   private readonly timer: NodeJS.Timeout;
   private closed = false;
@@ -167,6 +176,7 @@ export class WorkerConnectionManager {
       Math.max(1, Math.floor(options.heartbeatTimeoutSeconds ?? WORKER_HEARTBEAT_TIMEOUT_SECONDS)) *
       1000;
     this.jobLeaseDurationSeconds = options.jobLeaseDurationSeconds;
+    this.providerRuntime = options.providerRuntime;
     this.logger = options.logger ?? noopLogger;
 
     const staleCheckIntervalMs = Math.max(
@@ -181,6 +191,41 @@ export class WorkerConnectionManager {
 
   async start(): Promise<void> {
     await this.sweepStale();
+  }
+
+  private async assignmentPayload(assignment: JobAssignment): Promise<WorkerJobAssignment> {
+    const execution = normalizeHarnessExecution(assignment.agentConfiguration);
+    let providerCredential: WorkerJobAssignment["providerCredential"] = null;
+
+    if (
+      assignment.credentialInjectionAllowed &&
+      assignment.agentConfiguration.providerConnectionId &&
+      this.providerRuntime
+    ) {
+      try {
+        providerCredential =
+          (await resolveExecutionProvider(this.database, this.providerRuntime, {
+            organizationId: assignment.job.organizationId,
+            configuration: assignment.agentConfiguration,
+          })) ?? null;
+      } catch (error) {
+        this.logger.warn(
+          {
+            err: error,
+            jobId: assignment.job.id,
+            executionId: assignment.job.executionId,
+            organizationId: assignment.job.organizationId,
+          },
+          "Provider credential resolution failed for execution assignment",
+        );
+      }
+    }
+
+    return {
+      ...assignmentPayloadBase(assignment),
+      execution,
+      providerCredential,
+    };
   }
 
   accept(socket: WebSocket, worker: WorkerIdentity): void {
@@ -389,6 +434,10 @@ export class WorkerConnectionManager {
         await this.handleJobCancelled(connection, parsed);
         return;
       }
+      if (type === WORKER_MESSAGE_TYPES.executionEvent) {
+        await this.handleExecutionEvent(connection, parsed);
+        return;
+      }
     } catch (error) {
       if (error instanceof HttpError) {
         this.sendError(connection, error.code, error.message, jobMessageContext(parsed));
@@ -461,7 +510,7 @@ export class WorkerConnectionManager {
 
     this.send(
       connection,
-      serverMessage(WORKER_MESSAGE_TYPES.jobClaimed, assignmentPayload(assignment)),
+      serverMessage(WORKER_MESSAGE_TYPES.jobClaimed, await this.assignmentPayload(assignment)),
     );
   }
 
@@ -565,6 +614,34 @@ export class WorkerConnectionManager {
     this.sendJobUpdated(connection, result.job);
   }
 
+  private async handleExecutionEvent(connection: ActiveConnection, parsed: unknown): Promise<void> {
+    if (!Value.Check(WorkerExecutionEventMessageSchema, parsed)) {
+      this.reject(connection, "INVALID_MESSAGE", "Message does not match the worker protocol");
+      return;
+    }
+
+    const message = parsed as unknown as {
+      payload: {
+        jobId: string;
+        leaseId: string;
+        event: Record<string, unknown>;
+      };
+    };
+    const validated = validateEventEnvelope(message.payload.event);
+    if (!validated.valid) {
+      this.reject(connection, "INVALID_MESSAGE", "Execution event does not match the event schema");
+      return;
+    }
+
+    await recordExecutionEvent(this.database, {
+      organizationId: connection.worker.organizationId,
+      workerId: connection.worker.id,
+      jobId: message.payload.jobId,
+      leaseId: message.payload.leaseId,
+      event: validated.value,
+    });
+  }
+
   private sendJobUpdated(connection: ActiveConnection, job: JobSummary): void {
     this.send(
       connection,
@@ -590,7 +667,7 @@ export class WorkerConnectionManager {
       for (const assignment of assignments) {
         this.send(
           connection,
-          serverMessage(WORKER_MESSAGE_TYPES.jobAssigned, assignmentPayload(assignment)),
+          serverMessage(WORKER_MESSAGE_TYPES.jobAssigned, await this.assignmentPayload(assignment)),
         );
         if (assignment.job.cancellationRequestedAt && assignment.job.leaseId) {
           this.send(

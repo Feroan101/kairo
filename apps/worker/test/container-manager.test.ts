@@ -19,6 +19,7 @@ const managerConfig = {
   containerCommand: ["sleep", "60"],
   containerUser: { uid: 20_001, gid: 20_001 },
   network: "none" as const,
+  credentialInjection: false,
 };
 
 function specFor(jobId: string, workspacePath: string, attempt: number): ContainerSpec {

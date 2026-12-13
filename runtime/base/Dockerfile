@@ -24,5 +24,4 @@ USER kairo
 
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
-ENTRYPOINT ["python", "-m", "kairo_harness"]
-CMD ["--provider", "mock", "--task", "Confirm that the standalone Kairo harness is running."]
+CMD ["python", "-m", "kairo_harness", "--provider", "mock", "--task", "Confirm that the standalone Kairo harness is running."]

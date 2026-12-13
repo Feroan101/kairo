@@ -2,7 +2,7 @@
 
 The worker is a separate Node.js process that connects outbound to the control plane, claims durable jobs, and executes each job in an isolated, resource-limited container.
 
-Milestone 6.3 provides the container runtime and job lifecycle integration. Launching the Python harness inside the container and streaming harness events to the control plane belongs to milestone 6.4. Until then, the default container command is a placeholder (`sleep infinity`).
+The worker passes each assignment's normalized execution settings to the Python harness through a versioned input file inside the workspace. It tails the harness event file and forwards validated event envelopes to the control plane, then reports the terminal harness result when the container exits.
 
 ## Running
 
@@ -32,7 +32,8 @@ Docker Engine uses `/var/run/docker.sock` by default. Remote Docker API connecti
 | `KAIRO_RUNTIME_SOCKET` | unset | Absolute Docker-compatible Unix socket path. Takes precedence over `DOCKER_HOST`. |
 | `DOCKER_HOST` | `/var/run/docker.sock` | Docker-compatible API endpoint. |
 | `KAIRO_RUNTIME_IMAGE` | `kairo-harness:local` | Execution image. |
-| `KAIRO_CONTAINER_COMMAND` | `["sleep","infinity"]` | JSON array command. Replaced by the harness entrypoint in 6.4. |
+| `KAIRO_CONTAINER_COMMAND` | `["python","-m","kairo_harness"]` | JSON array command. The worker appends `--input`, `--events-file`, `--result-file`, and `--stream` flags. |
+| `KAIRO_ALLOW_CONTAINER_CREDENTIALS` | `false` | Opts the worker into receiving provider credentials over its authenticated control-plane connection. Credentials are injected as environment variables and never logged. |
 | `KAIRO_CONTAINER_USER` | current non-root uid:gid, or `10001:10001` when root | Numeric non-root `uid:gid`; root is rejected. |
 | `KAIRO_WORKSPACE_ROOT` | `<tmpdir>/kairo-worker/workspaces` | Absolute managed workspace root. |
 | `KAIRO_CONTAINER_CPU_CORES` | `1` | CPU limit, `0.1` to `64`. |
@@ -59,11 +60,13 @@ Each execution container is created with:
 - The configured numeric non-root user and working directory `/workspace`.
 - `CapDrop: ["ALL"]`, no added capabilities, and `no-new-privileges`.
 - A read-only root filesystem and a size-limited `noexec,nosuid,nodev` tmpfs at `/tmp`.
-- `NetworkMode: "none"`, no privileged mode, and no host runtime socket mounted into the container.
+- `NetworkMode: "none"`, no privileged mode, and no host runtime socket mounted into the container. Cloud model providers remain unreachable unless a future network policy explicitly permits them.
 - CPU, memory, swap, PID, and execution-time limits.
 - JSON-file log rotation and bounded worker-side log capture.
 
 Containers are labeled with the job, execution, organization, agent, worker, attempt, and management schema version. The worker uses those labels to adopt containers after reconnection and to remove containers that are no longer assigned to it. An execution attempt mismatch replaces the stale container and workspace.
+
+Harness input is written to `/workspace/.kairo/execution.json`; events are appended to `/workspace/.kairo/events.jsonl`; the terminal result is written to `/workspace/.kairo/result.json`. The worker drains events before removing the container so the final events and result are not lost.
 
 On cancel, timeout, shutdown, natural exit, and orphan reconciliation, the worker stops and removes the container and cleans up its workspace. If a container cannot be removed, the workspace is retained rather than deleting data that may still be mounted.
 
@@ -93,8 +96,8 @@ The integration suite verifies container creation, non-root execution, read-only
 
 ## Current limitations
 
-- The Python harness is not started and harness events are not forwarded; that is milestone 6.4.
-- Only the `none` network policy is implemented.
+- Only the `none` network policy is implemented, so external model providers are not reachable from execution containers yet.
+- Provider credentials are only delivered to workers that explicitly opt in with `KAIRO_ALLOW_CONTAINER_CREDENTIALS=true`.
 - Workspace disk usage is not quota-enforced by the container runtime. CPU, memory, PID, temporary filesystem, and duration limits are enforced.
 - Each worker should use its own `KAIRO_WORKSPACE_ROOT` when multiple workers share a host, because orphan cleanup owns the managed root.
 - The worker treats the Docker-compatible runtime and the control plane as trusted infrastructure. It never accepts container configuration directly from an agent.
@@ -104,7 +107,8 @@ The integration suite verifies container creation, non-root execution, read-only
 - `src/config.ts` — environment validation and limits.
 - `src/runtime/` — runtime interface, Docker Engine API backend, security/resource validation.
 - `src/workspace.ts` — managed workspace creation, containment checks, and cleanup.
-- `src/container-manager.ts` — container lifecycle, adoption, monitoring, timeout, and orphan cleanup.
+- `src/harness.ts` — versioned harness input, event tailing, provider environment mapping, and result parsing.
+- `src/container-manager.ts` — container lifecycle, adoption, monitoring, timeout, event forwarding, and orphan cleanup.
 - `src/transport.ts` — authenticated WebSocket transport with reconnect.
 - `src/agent.ts` — worker registration, heartbeats, claims, leases, cancellation, and status reporting.
 - `src/main.ts` — process entrypoint and signal handling.

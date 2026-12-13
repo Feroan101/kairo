@@ -35,6 +35,7 @@ function config(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
     pollIntervalMs: 10,
     outputTailBytes: 4_096,
     network: "none",
+    credentialInjection: false,
     maxConcurrentExecutions: 4,
     leaseRenewIntervalMs: 1_000,
     reconcileDelayMs: 10_000,
@@ -238,7 +239,7 @@ describe("WorkerAgent", () => {
     await waitFor(() => transport.last("worker.job.running") !== undefined);
     transport.emitClose({ code: 1006, reason: "network unavailable", willReconnect: true });
 
-    await waitFor(() => runtime.stopCalls.length > 0, 3_000);
+    await waitFor(() => runtime.stopCalls.length > 0 && runtime.containers.size === 0, 3_000);
 
     expect(runtime.containers.size).toBe(0);
   });

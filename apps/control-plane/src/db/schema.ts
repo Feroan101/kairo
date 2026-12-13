@@ -312,6 +312,43 @@ export const jobs = pgTable(
   ],
 );
 
+export const executionEvents = pgTable(
+  "execution_events",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "restrict" }),
+    executionId: uuid("execution_id")
+      .notNull()
+      .references(() => executions.id, { onDelete: "restrict" }),
+    jobId: uuid("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "restrict" }),
+    workerId: uuid("worker_id")
+      .notNull()
+      .references(() => workers.id, { onDelete: "restrict" }),
+    eventId: uuid("event_id").notNull(),
+    type: text("type").notNull(),
+    schemaVersion: text("schema_version").notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    correlationId: uuid("correlation_id"),
+    causationId: uuid("causation_id"),
+    sourceComponent: text("source_component").notNull(),
+    sourceInstanceId: text("source_instance_id"),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("execution_events_execution_event_unique").on(table.executionId, table.eventId),
+    index("execution_events_execution_occurred_idx").on(table.executionId, table.occurredAt),
+    index("execution_events_job_idx").on(table.jobId),
+    check("execution_events_type_format", sql`${table.type} ~ '^[a-z][a-z0-9]*(\\.[a-z0-9]+)+$'`),
+    check("execution_events_schema_version_not_empty", sql`length(${table.schemaVersion}) > 0`),
+    check("execution_events_source_not_empty", sql`length(${table.sourceComponent}) > 0`),
+  ],
+);
+
 export const workers = pgTable(
   "workers",
   {

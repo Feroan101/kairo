@@ -242,9 +242,13 @@ function nextMessage(socket: WebSocket): Promise<ServerMessage> {
       cleanup();
       resolve(JSON.parse(data.toString()) as ServerMessage);
     };
-    const onClose = (code: number) => {
+    const onClose = (code: number, reason: Buffer) => {
       cleanup();
-      reject(new Error(`Worker socket closed before a message arrived (code ${code})`));
+      reject(
+        new Error(
+          `Worker socket closed before a message arrived (code ${code}, reason ${reason.toString("utf8")})`,
+        ),
+      );
     };
 
     socket.once("message", onMessage);
@@ -306,10 +310,24 @@ describe("job WebSocket coordination", () => {
 
     const claimed = nextMessage(socket);
     sendJobMessage(socket, "worker.job.claim", { jobId });
-    const claimMessage = await claimed;
+    let claimMessage = await claimed;
+    while (claimMessage.type === "worker.job.available") {
+      claimMessage = await nextMessage(socket);
+    }
     expect(claimMessage).toMatchObject({
       type: "worker.job.claimed",
-      payload: { jobId, executionId: execution.id, status: "claimed", attempt: 1 },
+      payload: {
+        jobId,
+        executionId: execution.id,
+        status: "claimed",
+        attempt: 1,
+        execution: {
+          model: { provider: "openai", model: "gpt-5", streamResponses: true },
+          grantedPermissions: ["filesystem.read"],
+          policy: { maxIterations: 8, maxModelRequests: 8, maxToolCalls: 4 },
+        },
+        providerCredential: null,
+      },
     });
     const leaseId = claimMessage.payload.leaseId;
     if (typeof leaseId !== "string") throw new Error("Expected a job lease");
@@ -339,11 +357,40 @@ describe("job WebSocket coordination", () => {
       },
     });
 
+    const event = {
+      eventId: randomUUID(),
+      type: "execution.started",
+      schemaVersion: "1.0.0",
+      occurredAt: new Date().toISOString(),
+      correlationId: execution.id,
+      source: { component: "kairo-harness", instanceId: execution.id },
+      payload: { taskId: jobId },
+    };
+    sendJobMessage(reconnected, "worker.execution.event", { jobId, leaseId, event });
+    sendJobMessage(reconnected, "worker.execution.event", { jobId, leaseId, event });
+
     const renewed = nextMessage(reconnected);
     sendJobMessage(reconnected, "worker.job.renew", { jobId, leaseId });
     expect(await renewed).toMatchObject({
       type: "worker.job.renewed",
       payload: { jobId, leaseId },
+    });
+
+    const events = await server().inject({
+      method: "GET",
+      url: `/v1/organizations/${organization.id}/executions/${execution.id}/events`,
+      headers: auth(owner.token),
+    });
+    expect(events.statusCode).toBe(200);
+    expect(events.json()).toMatchObject({
+      events: [
+        {
+          eventId: event.eventId,
+          type: "execution.started",
+          correlationId: execution.id,
+          source: { component: "kairo-harness", instanceId: execution.id },
+        },
+      ],
     });
 
     const completed = nextMessage(reconnected);
@@ -369,7 +416,10 @@ describe("job WebSocket coordination", () => {
 
     const secondClaim = nextMessage(reconnected);
     sendJobMessage(reconnected, "worker.job.claim", { jobId: secondJobId });
-    const secondClaimMessage = await secondClaim;
+    let secondClaimMessage = await secondClaim;
+    while (secondClaimMessage.type === "worker.job.available") {
+      secondClaimMessage = await nextMessage(reconnected);
+    }
     const secondLeaseId = secondClaimMessage.payload.leaseId;
     if (typeof secondLeaseId !== "string") throw new Error("Expected a second lease");
 

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type HarnessEventEnvelope,
   WORKER_CLOSE_CODES,
   WORKER_MESSAGE_TYPES,
   WORKER_SCHEMA_VERSION,
@@ -55,6 +56,14 @@ function failureCode(error: unknown): string {
     return error.code;
   }
   return "CONTAINER_OPERATION_FAILED";
+}
+
+function harnessFailureCode(code: string | undefined): string {
+  const normalized = code
+    ?.toUpperCase()
+    .replace(/[^A-Z0-9_]/g, "_")
+    .slice(0, 64);
+  return normalized && /^[A-Z]/.test(normalized) ? normalized : "HARNESS_FAILURE";
 }
 
 function isRetryable(error: unknown): boolean {
@@ -568,6 +577,20 @@ export class WorkerAgent {
     this.drainDeferredAvailable();
   }
 
+  handleExecutionEvent(jobId: string, event: HarnessEventEnvelope): void {
+    const active = this.active.get(jobId);
+    if (!active) {
+      return;
+    }
+    this.transport.send(
+      workerMessage(WORKER_MESSAGE_TYPES.executionEvent, {
+        jobId: active.assignment.jobId,
+        leaseId: active.assignment.leaseId,
+        event,
+      }),
+    );
+  }
+
   private reportContainerExit(exit: ContainerExit, assignment: WorkerJobAssignment): void {
     if (exit.reason === "cancelled" || exit.reason === "shutdown" || exit.reason === "orphan") {
       return;
@@ -584,6 +607,21 @@ export class WorkerAgent {
         "Execution exceeded its memory limit",
         true,
       );
+      return;
+    }
+    if (exit.result) {
+      if (exit.result.status === "completed") {
+        this.sendCompleted(assignment);
+      } else if (exit.result.status === "cancelled") {
+        this.sendCancelled(assignment, exit.result.terminalReason ?? "execution cancelled");
+      } else {
+        this.sendFailed(
+          assignment,
+          harnessFailureCode(exit.result.error?.code),
+          failureReason(exit.result.error?.message ?? "Harness execution failed"),
+          exit.result.error?.retryable ?? true,
+        );
+      }
       return;
     }
     if (exit.state.exitCode === 0) {
@@ -718,6 +756,7 @@ export class WorkerAgent {
     const capabilities: WorkerCapabilities = {
       runtime: this.config.runtimeName,
       maxConcurrentExecutions: this.config.maxConcurrentExecutions,
+      credentialInjection: this.config.credentialInjection,
       labels: { ...this.config.labels },
     };
     if (this.runtimeInfo) {
