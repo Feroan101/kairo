@@ -5,8 +5,9 @@ import type {
 } from "@kairo/contracts";
 import type { WorkerConfig } from "./config.ts";
 import {
+  appendHarnessCommand,
   harnessCommand,
-  harnessEnvironment,
+  harnessEnvironments,
   harnessFiles,
   prepareHarnessExecution,
   readHarnessEvents,
@@ -83,7 +84,9 @@ export interface ContainerManagerOptions {
     | "pollIntervalMs"
     | "outputTailBytes"
     | "runtimeImage"
+    | "allowedRuntimeImages"
     | "containerCommand"
+    | "containerEnvironment"
     | "containerUser"
     | "network"
     | "credentialInjection"
@@ -407,6 +410,26 @@ export class ContainerManager {
       MAX_TMPFS_BYTES,
       Math.max(1_048_576, Math.floor(this.config.memoryBytes / 8)),
     );
+    if (!this.config.allowedRuntimeImages.includes(this.config.runtimeImage)) {
+      throw new RuntimeError(
+        "INVALID_CONTAINER_SPEC",
+        "Runtime image is not allowed by worker configuration",
+      );
+    }
+    const providerCredentials =
+      assignment.providerCredentials && assignment.providerCredentials.length > 0
+        ? assignment.providerCredentials
+        : assignment.providerCredential
+          ? [assignment.providerCredential]
+          : [];
+    const providerEnvironment = harnessEnvironments(
+      providerCredentials,
+      this.config.credentialInjection,
+    );
+    const environment: Record<string, string> = { ...this.config.containerEnvironment };
+    for (const [key, value] of Object.entries(providerEnvironment)) {
+      environment[key] = value;
+    }
     return {
       jobId: assignment.jobId,
       organizationId: assignment.organizationId,
@@ -419,10 +442,7 @@ export class ContainerManager {
         harnessFiles(workspacePath),
         assignment,
       ),
-      environment: harnessEnvironment(
-        assignment.providerCredential,
-        this.config.credentialInjection,
-      ),
+      environment,
       user: `${this.config.containerUser.uid}:${this.config.containerUser.gid}`,
       workspace: {
         hostPath: workspacePath,
@@ -627,6 +647,44 @@ export class ContainerManager {
       this.onExit?.(exit);
     }
     return exit;
+  }
+
+  async interruptGeneration(
+    jobId: string,
+    command: {
+      commandId: string;
+      requestedAt: string;
+      reason: string | null;
+    },
+  ): Promise<boolean> {
+    const entry = this.entries.get(jobId);
+    const workspacePath = entry?.workspacePath;
+    if (!workspacePath) {
+      return false;
+    }
+    const files = harnessFiles(workspacePath);
+    await appendHarnessCommand(files.hostCommands, {
+      schemaVersion: "1.0.0",
+      commandId: command.commandId,
+      type: "generation.interrupt",
+      jobId,
+      executionId: entry.executionId,
+      requestedAt: command.requestedAt,
+      reason: command.reason,
+    });
+    this.logger.info(
+      {
+        event: "container.generation_interrupt_requested",
+        jobId,
+        executionId: entry.executionId,
+        organizationId: entry.organizationId,
+        agentId: entry.agentId,
+        workerId: entry.workerId,
+        containerId: entry.containerId,
+      },
+      "container.generation_interrupt_requested",
+    );
+    return true;
   }
 
   acknowledgeEvent(jobId: string, eventId: string): void {

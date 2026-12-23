@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { WorkerCapabilities } from "@kairo/contracts";
+import type { ExecutionPlan, HarnessExecutionSpec, WorkerCapabilities } from "@kairo/contracts";
 import { and, count, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import type { Database } from "../db/client.ts";
 import { agents, executions, jobs, workers } from "../db/schema.ts";
 import { HttpError, notFound } from "../errors.ts";
+import { normalizeHarnessExecution } from "../executions/harness.ts";
 import {
   EXECUTION_TRANSITION_AUDIT_ACTIONS,
   type ExecutionStatus,
@@ -48,6 +49,8 @@ export interface JobSummary {
   finishedAt: Date | null;
   cancellationRequestedAt: Date | null;
   cancellationReason: string | null;
+  generationInterruptRequestedAt: Date | null;
+  generationInterruptReason: string | null;
   failureCode: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -58,6 +61,8 @@ export interface JobAssignment {
   task: string;
   correlationId: string | null;
   agentConfiguration: AgentConfiguration;
+  harnessSpec: HarnessExecutionSpec;
+  executionPlan: ExecutionPlan | null;
   credentialInjectionAllowed: boolean;
 }
 
@@ -145,6 +150,8 @@ function summarize(row: JobRow): JobSummary {
     finishedAt: row.finishedAt,
     cancellationRequestedAt: row.cancellationRequestedAt,
     cancellationReason: row.cancellationReason,
+    generationInterruptRequestedAt: row.generationInterruptRequestedAt,
+    generationInterruptReason: row.generationInterruptReason,
     failureCode: row.failureCode,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -209,7 +216,7 @@ async function updateExecutionForJob(
         and(
           eq(executions.id, job.executionId),
           eq(executions.organizationId, job.organizationId),
-          eq(executions.status, "queued"),
+          inArray(executions.status, ["queued", "analysing", "routing"]),
         ),
       )
       .returning({ id: executions.id });
@@ -231,7 +238,15 @@ async function updateExecutionForJob(
         and(
           eq(executions.id, job.executionId),
           eq(executions.organizationId, job.organizationId),
-          inArray(executions.status, ["queued", "starting", "recovering"]),
+          inArray(executions.status, [
+            "queued",
+            "analysing",
+            "routing",
+            "starting",
+            "recovering",
+            "waiting_for_tool",
+            "waiting_for_user",
+          ]),
         ),
       )
       .returning({ id: executions.id });
@@ -240,13 +255,32 @@ async function updateExecutionForJob(
 
   const cancellationSources: ExecutionStatus[] =
     input.sourceJobStatus === "queued"
-      ? ["queued", "starting", "recovering"]
-      : ["queued", "starting", "running", "recovering"];
+      ? ["queued", "analysing", "routing", "starting", "recovering"]
+      : [
+          "queued",
+          "analysing",
+          "routing",
+          "starting",
+          "running",
+          "waiting_for_tool",
+          "waiting_for_user",
+          "cancelling",
+          "recovering",
+        ];
   const sources: ExecutionStatus[] =
     to === "completed"
-      ? ["starting", "running", "recovering"]
+      ? ["starting", "running", "recovering", "waiting_for_tool", "waiting_for_user"]
       : to === "failed"
-        ? ["queued", "starting", "running", "recovering"]
+        ? [
+            "queued",
+            "analysing",
+            "routing",
+            "starting",
+            "running",
+            "waiting_for_tool",
+            "waiting_for_user",
+            "recovering",
+          ]
         : cancellationSources;
   const values =
     to === "completed"
@@ -411,6 +445,8 @@ export async function claimJob(
         task: executions.task,
         correlationId: executions.correlationId,
         agentConfiguration: agents.configuration,
+        harnessSpec: executions.harnessSpec,
+        executionPlan: executions.executionPlan,
       })
       .from(jobs)
       .innerJoin(executions, eq(jobs.executionId, executions.id))
@@ -440,6 +476,8 @@ export async function claimJob(
         finishedAt: null,
         cancellationRequestedAt: null,
         cancellationReason: null,
+        generationInterruptRequestedAt: null,
+        generationInterruptReason: null,
         failureCode: null,
       })
       .where(and(eq(jobs.id, candidate.job.id), eq(jobs.status, "queued")))
@@ -460,6 +498,9 @@ export async function claimJob(
         task: candidate.task,
         correlationId: candidate.correlationId,
         agentConfiguration: candidate.agentConfiguration,
+        harnessSpec:
+          candidate.harnessSpec ?? normalizeHarnessExecution(candidate.agentConfiguration),
+        executionPlan: candidate.executionPlan,
         credentialInjectionAllowed: worker.capabilities.credentialInjection === true,
       },
       row: updated,
@@ -512,7 +553,14 @@ export async function renewJobLease(
         leaseExpiresAt: leaseExpiry(now, leaseDurationSeconds),
         lastLeaseRenewedAt: now,
       })
-      .where(and(eq(jobs.id, job.id), eq(jobs.leaseId, job.leaseId)))
+      .where(
+        and(
+          eq(jobs.id, input.jobId),
+          eq(jobs.organizationId, input.organizationId),
+          eq(jobs.workerId, input.workerId),
+          eq(jobs.leaseId, input.leaseId),
+        ),
+      )
       .returning();
     if (!updated) {
       throw new HttpError(409, "LEASE_RENEWAL_CONFLICT", "Job lease changed concurrently");
@@ -599,6 +647,8 @@ export async function reportJobStatus(
           startedAt: null,
           lastLeaseRenewedAt: null,
           failureCode: null,
+          generationInterruptRequestedAt: null,
+          generationInterruptReason: null,
         })
         .where(ownership)
         .returning();
@@ -613,7 +663,7 @@ export async function reportJobStatus(
           and(
             eq(executions.id, job.executionId),
             eq(executions.organizationId, job.organizationId),
-            eq(executions.status, "running"),
+            inArray(executions.status, ["running", "waiting_for_tool", "waiting_for_user"]),
           ),
         )
         .returning({ id: executions.id });
@@ -642,6 +692,8 @@ export async function reportJobStatus(
           ? {
               cancellationRequestedAt: sql`coalesce(${jobs.cancellationRequestedAt}, ${sqlTimestamp(now)})`,
               cancellationReason: reason,
+              generationInterruptRequestedAt: null,
+              generationInterruptReason: null,
             }
           : {}),
         ...(failureCode !== undefined ? { failureCode } : {}),
@@ -798,6 +850,74 @@ export async function requestJobCancellation(
   };
 }
 
+export interface RequestJobGenerationInterruptInput {
+  organizationId: string;
+  executionId: string;
+  reason?: string | undefined;
+  now?: Date | undefined;
+}
+
+export interface JobGenerationInterruptResult {
+  job: JobSummary;
+  changed: boolean;
+  notifyWorker: boolean;
+}
+
+export async function requestJobGenerationInterrupt(
+  database: Database,
+  input: RequestJobGenerationInterruptInput,
+): Promise<JobGenerationInterruptResult | undefined> {
+  const now = input.now ?? new Date();
+  const reason = normalizeReason(input.reason);
+
+  const result = await database.db.transaction(async (tx) => {
+    const [job] = await tx
+      .select()
+      .from(jobs)
+      .where(
+        and(eq(jobs.organizationId, input.organizationId), eq(jobs.executionId, input.executionId)),
+      )
+      .for("update")
+      .limit(1);
+
+    if (!job) {
+      return undefined;
+    }
+    const notifyWorker = isActiveJobStatus(job.status) && job.leaseId !== null;
+    if (!notifyWorker || job.cancellationRequestedAt) {
+      return { row: job, changed: false, notifyWorker: false };
+    }
+    if (job.generationInterruptRequestedAt) {
+      return { row: job, changed: false, notifyWorker: true };
+    }
+
+    const [updated] = await tx
+      .update(jobs)
+      .set({
+        generationInterruptRequestedAt: now,
+        generationInterruptReason: reason,
+      })
+      .where(and(eq(jobs.id, job.id), isNull(jobs.generationInterruptRequestedAt)))
+      .returning();
+    if (!updated) {
+      throw new HttpError(409, "JOB_INTERRUPTION_CONFLICT", "Job changed concurrently");
+    }
+    return { row: updated, changed: true, notifyWorker: true };
+  });
+
+  if (!result) {
+    return undefined;
+  }
+  if (result.changed) {
+    await recordJobTransition(database, result.row, "job.generation_interrupt_requested");
+  }
+  return {
+    job: summarize(result.row),
+    changed: result.changed,
+    notifyWorker: result.notifyWorker,
+  };
+}
+
 export interface ExpireJobLeasesInput {
   now?: Date | undefined;
   limit?: number | undefined;
@@ -853,6 +973,8 @@ export async function expireJobLeases(
               startedAt: null,
               lastLeaseRenewedAt: null,
               failureCode: null,
+              generationInterruptRequestedAt: null,
+              generationInterruptReason: null,
             }
           : {
               status: outcome === "failed" ? ("failed" as const) : ("cancelled" as const),
@@ -879,7 +1001,7 @@ export async function expireJobLeases(
             and(
               eq(executions.id, job.executionId),
               eq(executions.organizationId, job.organizationId),
-              eq(executions.status, "running"),
+              inArray(executions.status, ["running", "waiting_for_tool", "waiting_for_user"]),
             ),
           )
           .returning({ id: executions.id });
@@ -946,7 +1068,7 @@ export async function listAvailableJobsForWorker(
         eq(jobs.organizationId, input.organizationId),
         eq(jobs.status, "queued"),
         isNull(jobs.cancellationRequestedAt),
-        inArray(executions.status, ["queued", "starting", "recovering"]),
+        inArray(executions.status, ["queued", "analysing", "routing", "starting", "recovering"]),
         ...capabilitiesMatchSql(jobs.requiredCapabilities, worker.capabilities),
       ),
     )
@@ -971,6 +1093,8 @@ export async function listActiveJobsForWorker(
       task: executions.task,
       correlationId: executions.correlationId,
       agentConfiguration: agents.configuration,
+      harnessSpec: executions.harnessSpec,
+      executionPlan: executions.executionPlan,
     })
     .from(jobs)
     .innerJoin(executions, eq(jobs.executionId, executions.id))
@@ -990,6 +1114,8 @@ export async function listActiveJobsForWorker(
     task: row.task,
     correlationId: row.correlationId,
     agentConfiguration: row.agentConfiguration,
+    harnessSpec: row.harnessSpec ?? normalizeHarnessExecution(row.agentConfiguration),
+    executionPlan: row.executionPlan,
     credentialInjectionAllowed: worker?.capabilities.credentialInjection === true,
   }));
 }

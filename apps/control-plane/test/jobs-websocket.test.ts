@@ -63,6 +63,7 @@ beforeAll(async () => {
       port: 3000,
       sessionTtlSeconds: 3600,
       logLevel: "silent",
+      webOrigin: "http://127.0.0.1:5173",
     },
     workerHeartbeatIntervalSeconds: 1,
     workerHeartbeatTimeoutSeconds: 30,
@@ -343,6 +344,24 @@ describe("job WebSocket coordination", () => {
         providerCredential: null,
       },
     });
+
+    const updatedAgent = await server().inject({
+      method: "PATCH",
+      url: `/v1/organizations/${organization.id}/agents/${agent.id}`,
+      headers: auth(owner.token),
+      payload: {
+        configuration: {
+          ...validAgentConfiguration(),
+          model: "gpt-5-mini",
+          systemInstructions: "Changed after dispatch; execution must keep its snapshot.",
+          modelSettings: {
+            ...validAgentConfiguration().modelSettings,
+            streamResponses: false,
+          },
+        },
+      },
+    });
+    expect(updatedAgent.statusCode).toBe(200);
     const leaseId = claimMessage.payload.leaseId;
     if (typeof leaseId !== "string") throw new Error("Expected a job lease");
 
@@ -477,6 +496,103 @@ describe("job WebSocket coordination", () => {
     );
 
     reconnected.close(1000, "done");
+  });
+
+  it("delivers durable generation interrupts and tracks interrupt state transitions", async () => {
+    const owner = await setupUser("job-ws-generation-interrupt");
+    const organization = await createOrganization(owner.token);
+    const agent = await createAgent(owner.token, organization.id);
+    const worker = await registerWorker(owner.token, organization.id);
+
+    const socket = await connect(worker.token);
+    expect((await nextMessage(socket)).type).toBe("worker.registered");
+
+    const available = nextMessage(socket);
+    const execution = await createExecution(owner.token, organization.id, agent.id);
+    const availableMessage = await available;
+    const jobId = availableMessage.payload.jobId;
+    if (typeof jobId !== "string") throw new Error("Expected a job id");
+
+    const claimed = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.claim", { jobId });
+    let claimMessage = await claimed;
+    while (claimMessage.type === "worker.job.available") {
+      claimMessage = await nextMessage(socket);
+    }
+    const leaseId = claimMessage.payload.leaseId;
+    if (typeof leaseId !== "string") throw new Error("Expected a job lease");
+
+    const running = nextMessage(socket);
+    sendJobMessage(socket, "worker.job.running", { jobId, leaseId });
+    expect(await running).toMatchObject({
+      type: "worker.job.updated",
+      payload: { jobId, status: "running" },
+    });
+
+    const interrupt = nextMessage(socket);
+    const interruptResponse = await server().inject({
+      method: "POST",
+      url: `/v1/organizations/${organization.id}/executions/${execution.id}/interrupt`,
+      headers: auth(owner.token),
+      payload: { scope: "generation", reason: "Stop this response" },
+    });
+    expect(interruptResponse.statusCode).toBe(200);
+    const interruptMessage = await interrupt;
+    expect(interruptMessage).toMatchObject({
+      type: "worker.execution.generation_interrupt",
+      payload: {
+        jobId,
+        leaseId,
+        reason: "Stop this response",
+      },
+    });
+    expect(interruptMessage.payload).toHaveProperty("requestedAt");
+    expect(interruptMessage.payload).not.toHaveProperty("scope");
+
+    const interruptEvent = {
+      eventId: randomUUID(),
+      type: "execution.generation.interrupted",
+      schemaVersion: "1.0.0",
+      occurredAt: new Date().toISOString(),
+      correlationId: execution.id,
+      source: { component: "kairo-harness", instanceId: execution.id },
+      payload: { jobId, reason: "Stop this response" },
+    };
+    const interruptAck = nextMessage(socket);
+    sendJobMessage(socket, "worker.execution.event", { jobId, leaseId, event: interruptEvent });
+    expect(await interruptAck).toMatchObject({
+      type: "worker.execution.event.ack",
+      payload: { eventId: interruptEvent.eventId },
+    });
+    expect((await readExecution(owner.token, organization.id, execution.id)).status).toBe(
+      "waiting_for_user",
+    );
+
+    const duplicateAck = nextMessage(socket);
+    sendJobMessage(socket, "worker.execution.event", { jobId, leaseId, event: interruptEvent });
+    expect(await duplicateAck).toMatchObject({
+      type: "worker.execution.event.ack",
+      payload: { eventId: interruptEvent.eventId },
+    });
+    expect((await readExecution(owner.token, organization.id, execution.id)).status).toBe(
+      "waiting_for_user",
+    );
+
+    const resumeEvent = {
+      ...interruptEvent,
+      eventId: randomUUID(),
+      type: "execution.generation.resumed",
+      payload: { jobId },
+    };
+    const resumeAck = nextMessage(socket);
+    sendJobMessage(socket, "worker.execution.event", { jobId, leaseId, event: resumeEvent });
+    expect(await resumeAck).toMatchObject({
+      type: "worker.execution.event.ack",
+      payload: { eventId: resumeEvent.eventId },
+    });
+    expect((await readExecution(owner.token, organization.id, execution.id)).status).toBe("running");
+
+    socket.close(1000, "done");
   });
 
   it("includes job and lease context when rejecting a job message", async () => {

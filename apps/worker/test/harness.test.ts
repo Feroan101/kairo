@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  appendHarnessCommand,
   harnessCommand,
   harnessEnvironment,
   harnessFiles,
@@ -59,9 +60,43 @@ describe("worker harness integration", () => {
       "/workspace/.kairo/execution.json",
       "--events-file",
       "/workspace/.kairo/events.jsonl",
+      "--commands-file",
+      "/workspace/.kairo/commands.jsonl",
       "--result-file",
       "/workspace/.kairo/result.json",
+      "--interrupt-grace-seconds",
+      "2",
     ]);
+  });
+
+  it("appends durable generation interrupt commands", async () => {
+    const job = assignment({
+      generationInterruptRequestedAt: "2026-01-02T00:00:00.000Z",
+      generationInterruptReason: "esc",
+    });
+    const files = await prepareHarnessExecution({
+      workspacePath,
+      assignment: job,
+      containerUser: { uid: 20_001, gid: 20_001 },
+    });
+
+    const command = {
+      schemaVersion: "1.0.0" as const,
+      commandId: "interrupt:1",
+      type: "generation.interrupt" as const,
+      jobId: IDS.job,
+      executionId: IDS.execution,
+      requestedAt: "2026-01-02T00:00:01.000Z",
+      reason: "esc",
+    };
+    await appendHarnessCommand(files.hostCommands, command);
+    const lines = (await readFile(files.hostCommands, "utf8")).trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[0] ?? "{}")).toMatchObject({
+      type: "generation.interrupt",
+      requestedAt: "2026-01-02T00:00:00.000Z",
+    });
+    expect(JSON.parse(lines[1] ?? "{}")).toEqual(command);
   });
 
   it("maps provider credentials only when injection is enabled", () => {

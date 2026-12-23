@@ -21,6 +21,7 @@ interface ActiveJob {
   assignment: WorkerJobAssignment;
   launching: boolean;
   cancelling: boolean;
+  pendingInterrupt?: { reason: string | null; requestedAt: string };
 }
 
 interface ExecutionEventDelivery {
@@ -239,6 +240,9 @@ export class WorkerAgent {
             message.payload.reason ?? "cancellation requested",
           );
           return;
+        case WORKER_MESSAGE_TYPES.generationInterrupt:
+          await this.handleGenerationInterrupt(message.payload);
+          return;
       }
     } catch (error) {
       this.logger.error(
@@ -371,8 +375,14 @@ export class WorkerAgent {
           assignment.cancellationReason ?? "cancellation requested",
         );
       } else if (existing.launching) {
-        return;
+        this.queueGenerationInterrupt(existing, assignment);
       } else {
+        if (assignment.generationInterruptRequestedAt) {
+          await this.requestGenerationInterrupt(assignment, {
+            requestedAt: assignment.generationInterruptRequestedAt,
+            reason: assignment.generationInterruptReason ?? null,
+          });
+        }
         await this.ensureAssignment(assignment);
       }
       return;
@@ -403,6 +413,8 @@ export class WorkerAgent {
       );
       return;
     }
+
+    this.queueGenerationInterrupt(active, assignment);
 
     if (assignment.status === "claimed") {
       this.sendAccepted(assignment);
@@ -459,6 +471,7 @@ export class WorkerAgent {
       active.launching = false;
       active.assignment = { ...active.assignment, status: "running" };
       this.sendRunning(active.assignment);
+      await this.flushPendingGenerationInterrupt(active);
     } catch (error) {
       const active = this.active.get(assignment.jobId);
       this.active.delete(assignment.jobId);
@@ -517,9 +530,21 @@ export class WorkerAgent {
     }
     if (payload.status === "accepted" || payload.status === "running") {
       active.assignment = { ...active.assignment, status: payload.status };
+      if (payload.generationInterruptRequestedAt) {
+        await this.requestGenerationInterrupt(active.assignment, {
+          requestedAt: payload.generationInterruptRequestedAt,
+          reason: null,
+        });
+      }
       return;
     }
     if (payload.status !== "queued" && !isTerminalStatus(payload.status)) {
+      if (payload.generationInterruptRequestedAt) {
+        await this.requestGenerationInterrupt(active.assignment, {
+          requestedAt: payload.generationInterruptRequestedAt,
+          reason: null,
+        });
+      }
       return;
     }
     this.clearExecutionEventDelivery(payload.jobId);
@@ -536,6 +561,89 @@ export class WorkerAgent {
     }
     this.active.delete(payload.jobId);
     this.drainDeferredAvailable();
+  }
+
+  private async handleGenerationInterrupt(
+    payload: Extract<WorkerServerMessage, { type: "worker.execution.generation_interrupt" }>["payload"],
+  ): Promise<void> {
+    const active = this.active.get(payload.jobId);
+    if (!active || active.assignment.leaseId !== payload.leaseId) {
+      return;
+    }
+    await this.requestGenerationInterrupt(active.assignment, {
+      requestedAt: payload.requestedAt,
+      reason: payload.reason ?? null,
+    });
+  }
+
+  private queueGenerationInterrupt(
+    active: ActiveJob,
+    assignment: WorkerJobAssignment,
+  ): void {
+    if (!assignment.generationInterruptRequestedAt) {
+      return;
+    }
+    if (
+      active.assignment.generationInterruptRequestedAt ===
+        assignment.generationInterruptRequestedAt ||
+      active.pendingInterrupt?.requestedAt === assignment.generationInterruptRequestedAt
+    ) {
+      return;
+    }
+    active.pendingInterrupt = {
+      requestedAt: assignment.generationInterruptRequestedAt,
+      reason: assignment.generationInterruptReason ?? null,
+    };
+  }
+
+  private async flushPendingGenerationInterrupt(active: ActiveJob): Promise<void> {
+    const pending = active.pendingInterrupt;
+    if (!pending) {
+      return;
+    }
+    const delivered = await this.requestGenerationInterrupt(active.assignment, pending);
+    if (delivered) {
+      active.pendingInterrupt = undefined;
+    }
+  }
+
+  private async requestGenerationInterrupt(
+    assignment: WorkerJobAssignment,
+    interrupt: { requestedAt: string; reason: string | null },
+  ): Promise<boolean> {
+    const active = this.active.get(assignment.jobId);
+    if (active?.launching) {
+      this.queueGenerationInterrupt(active, {
+        ...assignment,
+        generationInterruptRequestedAt: interrupt.requestedAt,
+        generationInterruptReason: interrupt.reason,
+      });
+      return false;
+    }
+    if (active?.assignment.generationInterruptRequestedAt === interrupt.requestedAt) {
+      return true;
+    }
+    try {
+      const delivered = await this.containers.interruptGeneration(assignment.jobId, {
+        commandId: `interrupt:${assignment.jobId}:${interrupt.requestedAt}`,
+        requestedAt: interrupt.requestedAt,
+        reason: interrupt.reason,
+      });
+      if (delivered && active) {
+        active.assignment = {
+          ...active.assignment,
+          generationInterruptRequestedAt: interrupt.requestedAt,
+          generationInterruptReason: interrupt.reason,
+        };
+      }
+      return delivered;
+    } catch (error) {
+      this.logger.error(
+        { err: error, jobId: assignment.jobId, executionId: assignment.executionId },
+        "Failed to request harness generation interrupt",
+      );
+      return false;
+    }
   }
 
   private async handleCancellation(jobId: string, leaseId: string, reason: string): Promise<void> {

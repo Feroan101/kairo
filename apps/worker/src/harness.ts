@@ -1,5 +1,13 @@
-import { chown, type FileHandle, mkdir, open, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  appendFile,
+  chown,
+  type FileHandle,
+  mkdir,
+  open,
+  readFile,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
 import {
   HARNESS_EXECUTION_SCHEMA_VERSION,
   type HarnessEventEnvelope,
@@ -7,6 +15,8 @@ import {
   type HarnessExecutionInput,
   type HarnessExecutionResult,
   HarnessExecutionResultSchema,
+  type HarnessGenerationInterruptCommand,
+  HarnessGenerationInterruptCommandSchema,
   type HarnessProviderCredential,
   type WorkerJobAssignment,
 } from "@kairo/contracts";
@@ -17,15 +27,20 @@ import { errorMessage, RuntimeError } from "./runtime/errors.ts";
 const HARNESS_DIRECTORY = ".kairo";
 const INPUT_FILE = "execution.json";
 const EVENTS_FILE = "events.jsonl";
+const COMMANDS_FILE = "commands.jsonl";
 const RESULT_FILE = "result.json";
+
+export const DEFAULT_GENERATION_INTERRUPT_GRACE_SECONDS = 2;
 
 export interface HarnessFiles {
   hostDirectory: string;
   hostInput: string;
   hostEvents: string;
+  hostCommands: string;
   hostResult: string;
   containerInput: string;
   containerEvents: string;
+  containerCommands: string;
   containerResult: string;
 }
 
@@ -35,9 +50,11 @@ export function harnessFiles(workspacePath: string): HarnessFiles {
     hostDirectory,
     hostInput: join(hostDirectory, INPUT_FILE),
     hostEvents: join(hostDirectory, EVENTS_FILE),
+    hostCommands: join(hostDirectory, COMMANDS_FILE),
     hostResult: join(hostDirectory, RESULT_FILE),
     containerInput: `/workspace/${HARNESS_DIRECTORY}/${INPUT_FILE}`,
     containerEvents: `/workspace/${HARNESS_DIRECTORY}/${EVENTS_FILE}`,
+    containerCommands: `/workspace/${HARNESS_DIRECTORY}/${COMMANDS_FILE}`,
     containerResult: `/workspace/${HARNESS_DIRECTORY}/${RESULT_FILE}`,
   };
 }
@@ -74,6 +91,19 @@ export async function prepareHarnessExecution(input: {
     mode: 0o600,
   });
   await chownIfRoot(files.hostInput, input.containerUser);
+  await writeFile(files.hostCommands, "", { mode: 0o600 });
+  await chownIfRoot(files.hostCommands, input.containerUser);
+  if (assignment.generationInterruptRequestedAt) {
+    await appendHarnessCommand(files.hostCommands, {
+      schemaVersion: HARNESS_EXECUTION_SCHEMA_VERSION,
+      commandId: `interrupt:${assignment.jobId}:${assignment.generationInterruptRequestedAt}`,
+      type: "generation.interrupt",
+      jobId: assignment.jobId,
+      executionId: assignment.executionId,
+      requestedAt: assignment.generationInterruptRequestedAt,
+      reason: assignment.generationInterruptReason ?? null,
+    });
+  }
   return files;
 }
 
@@ -82,14 +112,21 @@ export function harnessCommand(
   files: HarnessFiles,
   input: WorkerJobAssignment,
 ): string[] {
+  const graceSeconds =
+    input.execution?.policy.generationInterruptGraceSeconds ??
+    DEFAULT_GENERATION_INTERRUPT_GRACE_SECONDS;
   const command = [
     ...baseCommand,
     "--input",
     files.containerInput,
     "--events-file",
     files.containerEvents,
+    "--commands-file",
+    files.containerCommands,
     "--result-file",
     files.containerResult,
+    "--interrupt-grace-seconds",
+    String(graceSeconds),
   ];
   if (input.execution?.model.streamResponses) {
     command.push("--stream");
@@ -118,21 +155,49 @@ export function harnessEnvironment(
   if (!enabled || !credential) {
     return {};
   }
-  const environment: Record<string, string> = {};
-  if (credential.apiKey) {
-    const apiKeyVariable = API_KEY_ENV[credential.provider];
-    if (!apiKeyVariable) {
-      throw new RuntimeError(
-        "HARNESS_PROVIDER_NOT_CONFIGURED",
-        `Provider ${credential.provider} does not accept an API key`,
-      );
-    }
-    environment[apiKeyVariable] = credential.apiKey;
+  return harnessEnvironments([credential], enabled);
+}
+
+export function harnessEnvironments(
+  credentials: readonly HarnessProviderCredential[] | null | undefined,
+  enabled: boolean,
+): Record<string, string> {
+  if (!enabled || !credentials || credentials.length === 0) {
+    return {};
   }
-  if (credential.baseUrl) {
-    environment[BASE_URL_ENV[credential.provider]] = credential.baseUrl;
+  const environment: Record<string, string> = {};
+  for (const credential of credentials) {
+    if (credential.apiKey) {
+      const apiKeyVariable = API_KEY_ENV[credential.provider];
+      if (!apiKeyVariable) {
+        throw new RuntimeError(
+          "HARNESS_PROVIDER_NOT_CONFIGURED",
+          `Provider ${credential.provider} does not accept an API key`,
+        );
+      }
+      if (environment[apiKeyVariable] === undefined) {
+        environment[apiKeyVariable] = credential.apiKey;
+      }
+    }
+    if (credential.baseUrl) {
+      const baseUrlVariable = BASE_URL_ENV[credential.provider];
+      if (environment[baseUrlVariable] === undefined) {
+        environment[baseUrlVariable] = credential.baseUrl;
+      }
+    }
   }
   return environment;
+}
+
+export async function appendHarnessCommand(
+  path: string,
+  command: HarnessGenerationInterruptCommand,
+): Promise<void> {
+  if (!Value.Check(HarnessGenerationInterruptCommandSchema, command)) {
+    throw new RuntimeError("HARNESS_COMMAND_INVALID", "Invalid harness command");
+  }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await appendFile(path, `${JSON.stringify(command)}\n`, { mode: 0o600 });
 }
 
 export interface HarnessEventRecord {

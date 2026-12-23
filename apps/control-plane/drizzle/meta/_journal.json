@@ -57,6 +57,27 @@
       "when": 1796986628564,
       "tag": "0007_absent_radioactive_man",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797407294975,
+      "tag": "0008_execution_harness_snapshot",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797702067971,
+      "tag": "0009_execution_orchestration",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797844776380,
+      "tag": "0010_nasty_the_enforcers",
+      "breakpoints": true
     }
   ]
 }

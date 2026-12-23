@@ -52,6 +52,8 @@ export function assignment(overrides: Partial<WorkerJobAssignment> = {}): Worker
     requiredCapabilities: {},
     cancellationRequestedAt: null,
     cancellationReason: null,
+    generationInterruptRequestedAt: null,
+    generationInterruptReason: null,
     execution: {
       systemInstructions: null,
       model: {

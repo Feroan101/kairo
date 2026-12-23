@@ -28,7 +28,19 @@ interface ExecutionResponse {
   organizationId: string;
   agentId: string;
   requestedByUserId: string | null;
-  status: "queued" | "starting" | "running" | "recovering" | "completed" | "failed" | "cancelled";
+  status:
+    | "queued"
+    | "analysing"
+    | "routing"
+    | "starting"
+    | "running"
+    | "waiting_for_tool"
+    | "waiting_for_user"
+    | "cancelling"
+    | "recovering"
+    | "completed"
+    | "failed"
+    | "cancelled";
   task: string;
   correlationId: string | null;
   startedAt: string | null;
@@ -52,6 +64,7 @@ beforeAll(async () => {
       port: 3000,
       sessionTtlSeconds: 3600,
       logLevel: "silent",
+      webOrigin: "http://127.0.0.1:5173",
     },
   });
   await app.ready();
@@ -196,6 +209,28 @@ describe("execution API", () => {
     expect(read.json()).toEqual(execution);
   });
 
+  it("accepts task-only execution requests and resolves the agent server-side", async () => {
+    const { token } = await setupUser("execution-api-task-only");
+    const organization = await createOrganization(token);
+    const agent = await createAgent(token, organization.id);
+
+    const response = await server().inject({
+      method: "POST",
+      url: executionsUrl(organization.id),
+      headers: auth(token),
+      payload: { task: "Review the task without choosing an agent" },
+    });
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({
+      agentId: agent.id,
+      status: "queued",
+      executionPlan: {
+        mode: "automatic",
+        primary: { provider: "openai", model: "gpt-5" },
+      },
+    });
+  });
+
   it("validates requests and enforces organization membership", async () => {
     const owner = await setupUser("execution-api-validation-owner");
     const member = await setupUser("execution-api-validation-member");
@@ -283,6 +318,15 @@ describe("execution API", () => {
       actorUserId: requester.user.id,
       to: "running",
     });
+    const interrupted = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, running.id)}/interrupt`,
+      headers: auth(requester.token),
+      payload: { scope: "generation", reason: "Stop this response" },
+    });
+    expect(interrupted.statusCode).toBe(200);
+    expect(interrupted.json()).toMatchObject({ status: "running" });
+
     const adminRequest = await server().inject({
       method: "POST",
       url: `${executionsUrl(organization.id, running.id)}/cancel`,
@@ -290,14 +334,14 @@ describe("execution API", () => {
       payload: {},
     });
     expect(adminRequest.statusCode).toBe(200);
-    expect(adminRequest.json()).toMatchObject({ status: "running" });
+    expect(adminRequest.json()).toMatchObject({ status: "cancelling" });
     expect((adminRequest.json() as ExecutionResponse).cancellationRequestedAt).toBeTypeOf("string");
 
     await transitionExecution(database().database, {
       organizationId: organization.id,
       executionId: running.id,
       actorUserId: admin.user.id,
-      to: "completed",
+      to: "cancelled",
     });
     const terminal = await server().inject({
       method: "POST",

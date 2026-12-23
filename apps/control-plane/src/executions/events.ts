@@ -1,8 +1,9 @@
 import type { HarnessEventEnvelope } from "@kairo/contracts";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import type { Database } from "../db/client.ts";
-import { executionEvents, jobs } from "../db/schema.ts";
+import { executionEvents, executions, jobs } from "../db/schema.ts";
 import { HttpError } from "../errors.ts";
+import { recordAuditEvent } from "../identity/service.ts";
 import { isActiveJobStatus, isJobLeaseExpired } from "../jobs/lifecycle.ts";
 
 export interface ExecutionEventSummary {
@@ -28,11 +29,14 @@ export interface RecordExecutionEventInput {
   event: HarnessEventEnvelope;
 }
 
+const GENERATION_INTERRUPT_EVENT = "execution.generation.interrupted";
+const GENERATION_RESUMED_EVENT = "execution.generation.resumed";
+
 export async function recordExecutionEvent(
   database: Database,
   input: RecordExecutionEventInput,
 ): Promise<boolean> {
-  return database.db.transaction(async (transaction) => {
+  const result = await database.db.transaction(async (transaction) => {
     const [job] = await transaction
       .select({
         organizationId: jobs.organizationId,
@@ -41,6 +45,7 @@ export async function recordExecutionEvent(
         leaseId: jobs.leaseId,
         leaseExpiresAt: jobs.leaseExpiresAt,
         status: jobs.status,
+        cancellationRequestedAt: jobs.cancellationRequestedAt,
       })
       .from(jobs)
       .where(and(eq(jobs.id, input.jobId), eq(jobs.organizationId, input.organizationId)))
@@ -87,8 +92,57 @@ export async function recordExecutionEvent(
       })
       .returning({ id: executionEvents.id });
 
-    return inserted.length > 0;
+    if (inserted.length === 0 || job.cancellationRequestedAt) {
+      return {
+        inserted: inserted.length > 0,
+        executionId: job.executionId,
+        transition: undefined as string | undefined,
+      };
+    }
+
+    let transition: string | undefined;
+    if (input.event.type === GENERATION_INTERRUPT_EVENT) {
+      const updated = await transaction
+        .update(executions)
+        .set({ status: "waiting_for_user" })
+        .where(
+          and(
+            eq(executions.id, job.executionId),
+            eq(executions.organizationId, input.organizationId),
+            inArray(executions.status, ["running", "waiting_for_tool"]),
+          ),
+        )
+        .returning({ id: executions.id });
+      transition = updated.length > 0 ? "execution.waiting_for_user" : undefined;
+    } else if (input.event.type === GENERATION_RESUMED_EVENT) {
+      const updated = await transaction
+        .update(executions)
+        .set({ status: "running" })
+        .where(
+          and(
+            eq(executions.id, job.executionId),
+            eq(executions.organizationId, input.organizationId),
+            eq(executions.status, "waiting_for_user"),
+          ),
+        )
+        .returning({ id: executions.id });
+      transition = updated.length > 0 ? "execution.generation_resumed" : undefined;
+    }
+
+    return { inserted: true, executionId: job.executionId, transition };
   });
+
+  if (result.transition) {
+    await recordAuditEvent(database, {
+      action: result.transition,
+      actorUserId: null,
+      organizationId: input.organizationId,
+      targetType: "execution",
+      targetId: result.executionId,
+    });
+  }
+
+  return result.inserted;
 }
 
 export async function listExecutionEvents(

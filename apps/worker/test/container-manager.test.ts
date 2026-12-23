@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type ContainerExit, ContainerManager } from "../src/container-manager.ts";
-import { harnessFiles } from "../src/harness.ts";
+import { harnessFiles, readHarnessEvents } from "../src/harness.ts";
+import { readFile } from "node:fs/promises";
 import type { ContainerSpec } from "../src/runtime/types.ts";
 import { WorkspaceManager } from "../src/workspace.ts";
 import { assignment, FakeRuntime, IDS, silentLogger, waitFor } from "./support.ts";
@@ -17,7 +18,9 @@ const managerConfig = {
   pollIntervalMs: 10,
   outputTailBytes: 4_096,
   runtimeImage: "kairo-harness:test",
+  allowedRuntimeImages: ["kairo-harness:test", "kairo-harness-coding:local"],
   containerCommand: ["sleep", "60"],
+  containerEnvironment: {},
   containerUser: { uid: 20_001, gid: 20_001 },
   network: "none" as const,
   credentialInjection: false,
@@ -177,6 +180,23 @@ describe("ContainerManager", () => {
 
     expect(exits[0]?.reason).toBe("timeout");
     expect(exits[0]?.timedOut).toBe(true);
+  });
+
+  it("writes generation interrupt commands into the durable command file", async () => {
+    const result = await manager.ensure(assignment(), IDS.worker, { allowCreate: true });
+    expect(result.kind).toBe("running");
+    if (result.kind !== "running") {
+      return;
+    }
+    const delivered = await manager.interruptGeneration(IDS.job, {
+      commandId: "interrupt:test",
+      requestedAt: "2026-01-02T00:00:00.000Z",
+      reason: "esc",
+    });
+    expect(delivered).toBe(true);
+    const commands = await readFile(harnessFiles(result.workspacePath).hostCommands, "utf8");
+    expect(commands).toContain('"type":"generation.interrupt"');
+    expect(commands).toContain('"reason":"esc"');
   });
 
   it("retains read events until the control plane acknowledges them", async () => {

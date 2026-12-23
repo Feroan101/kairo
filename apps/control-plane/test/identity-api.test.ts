@@ -38,6 +38,7 @@ beforeAll(async () => {
       port: 3000,
       sessionTtlSeconds: 3600,
       logLevel: "silent",
+      webOrigin: "http://127.0.0.1:5173",
     },
   });
   await app.ready();

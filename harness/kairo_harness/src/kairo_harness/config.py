@@ -27,12 +27,14 @@ class ExecutionConfig(BaseModel):
     task: str = Field(min_length=1)
     system_instructions: str | None = Field(default=None, max_length=8000)
     model: ModelConfig
+    fallback_models: list[ModelConfig] = Field(default_factory=list)
     tools: list[ToolSpec] = Field(default_factory=list)
     granted_permissions: frozenset[str] = Field(default_factory=frozenset)
     max_iterations: int = Field(default=8, ge=1, le=100)
     max_model_requests: int = Field(default=8, ge=1, le=100)
     max_tool_calls: int = Field(default=4, ge=0, le=100)
     timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
+    generation_interrupt_grace_seconds: float = Field(default=2.0, ge=0, le=10)
     correlation_id: UUID | None = None
 
     @field_validator("granted_permissions")

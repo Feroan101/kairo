@@ -1,12 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createAgent } from "../src/agents/service.ts";
-import { agents, auditEvents, executions } from "../src/db/schema.ts";
+import { createAgent, updateAgent } from "../src/agents/service.ts";
+import {
+  agents,
+  auditEvents,
+  executions,
+  providerConnections,
+  providerModels,
+} from "../src/db/schema.ts";
 import {
   assertExecutionCancellationAccess,
   getExecutionAccess,
 } from "../src/executions/authorization.ts";
+import { normalizeHarnessExecution } from "../src/executions/harness.ts";
 import {
   createExecution,
   getExecution,
@@ -82,10 +89,11 @@ async function auditActionsFor(executionId: string): Promise<string[]> {
 }
 
 describe("execution service", () => {
-  it("creates queued executions with traceable metadata", async () => {
+  it("creates queued executions with traceable metadata and snaps the harness spec", async () => {
     const db = database().database;
     const { member, organization, agent } = await setupOrganization();
     const correlationId = randomUUID();
+    const expectedSpec = normalizeHarnessExecution(validAgentConfiguration());
 
     const execution = await createExecution(db, {
       organizationId: organization.id,
@@ -121,6 +129,140 @@ describe("execution service", () => {
       second.id,
     ]);
     expect(await getExecution(db, randomUUID(), execution.id)).toBeUndefined();
+
+    const [stored] = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(eq(executions.id, execution.id))
+      .limit(1);
+    expect(stored?.harnessSpec).toEqual(expectedSpec);
+  });
+
+  it("creates task-only executions with an automatic route and starter agent", async () => {
+    const db = database().database;
+    const { owner, member, organization, agent } = await setupOrganization();
+    await db.db.update(agents).set({ status: "archived" }).where(eq(agents.id, agent.id));
+
+    const [connection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Automatic Routing Provider",
+        status: "active",
+        credentialCiphertext: "encrypted-test-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    if (!connection) throw new Error("Failed to create provider connection");
+    await db.db.insert(providerModels).values([
+      {
+        organizationId: organization.id,
+        providerConnectionId: connection.id,
+        providerType: "openai",
+        modelId: "auto-selected-model",
+        displayName: "Auto Selected Model",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      },
+      {
+        organizationId: organization.id,
+        providerConnectionId: connection.id,
+        providerType: "openai",
+        modelId: "fallback-model",
+        displayName: "Fallback Model",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      },
+    ]);
+
+    const execution = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: member.id,
+      task: "Implement a small API endpoint and run the tests",
+    });
+
+    expect(execution.agentId).not.toBe(agent.id);
+    expect(execution.executionPlan).toMatchObject({
+      mode: "automatic",
+      taskKind: "coding",
+      primary: {
+        provider: "openai",
+        model: "auto-selected-model",
+        providerConnectionId: connection.id,
+      },
+    });
+    expect(execution.executionPlan?.fallbacks).toEqual([
+      expect.objectContaining({ provider: "openai", model: "fallback-model" }),
+    ]);
+
+    const [snapshot] = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(eq(executions.id, execution.id))
+      .limit(1);
+    expect(snapshot?.harnessSpec?.fallbackModels).toEqual([
+      expect.objectContaining({ provider: "openai", model: "fallback-model" }),
+    ]);
+
+    const [starter] = await db.db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, execution.agentId))
+      .limit(1);
+    expect(starter?.name).toBe("Kairo coding Agent");
+    expect(starter?.configuration).toMatchObject({
+      modelProvider: "openai",
+      model: "auto-selected-model",
+      providerConnectionId: connection.id,
+    });
+    expect(await auditActionsFor(execution.id)).toEqual(
+      expect.arrayContaining(["execution.analysed", "execution.routed"]),
+    );
+  });
+
+  it("keeps the harness spec snapshot stable after agent configuration changes", async () => {
+    const db = database().database;
+    const { member, organization, agent } = await setupOrganization();
+
+    const execution = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: member.id,
+      agentId: agent.id,
+      task: "Use the original harness spec",
+    });
+
+    const [before] = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(eq(executions.id, execution.id))
+      .limit(1);
+    const expectedSpec = normalizeHarnessExecution(validAgentConfiguration());
+    expect(before?.harnessSpec).toEqual(expectedSpec);
+
+    await updateAgent(db, {
+      organizationId: organization.id,
+      agentId: agent.id,
+      actorUserId: member.id,
+      configuration: {
+        ...validAgentConfiguration(),
+        model: "gpt-5-mini",
+        systemInstructions: "Changed after execution creation.",
+        modelSettings: {
+          ...validAgentConfiguration().modelSettings,
+          temperature: 0.9,
+          streamResponses: false,
+        },
+      },
+    });
+
+    const [after] = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(eq(executions.id, execution.id))
+      .limit(1);
+    expect(after?.harnessSpec).toEqual(expectedSpec);
   });
 
   it("enforces lifecycle transitions and records audit events", async () => {
@@ -215,7 +357,7 @@ describe("execution service", () => {
     ).rejects.toMatchObject({ statusCode: 400, code: "VALIDATION_ERROR" });
   });
 
-  it("records cancellation requests without terminating running executions", async () => {
+  it("moves running executions into cancelling and records cancellation requests", async () => {
     const db = database().database;
     const { member, organization, agent } = await setupOrganization();
     const execution = await createExecution(db, {
@@ -237,7 +379,7 @@ describe("execution service", () => {
       actorUserId: member.id,
       reason: "No longer needed",
     });
-    expect(requested?.status).toBe("running");
+    expect(requested?.status).toBe("cancelling");
     expect(requested?.cancellationRequestedAt).not.toBeNull();
     expect(requested?.cancellationReason).toBe("No longer needed");
     expect(requested?.finishedAt).toBeNull();
