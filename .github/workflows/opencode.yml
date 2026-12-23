@@ -1,3 +1,4 @@
+
 name: opencode
 
 on:
@@ -11,7 +12,10 @@ jobs:
     if: |
       contains(github.event.comment.body, '/oc') ||
       contains(github.event.comment.body, '/opencode')
+
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     permissions:
       contents: write
       pull-requests: write
@@ -25,10 +29,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install OpenCode v1
+        run: |
+          npm install --global opencode-ai@1.19.5
+          opencode --version
+
       - name: Run OpenCode
-        uses: anomalyco/opencode/github@latest
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-        with:
-          model: opencode/deepseek-v4.1-flash-free
-          # share: true
+          MODEL: opencode/deepseek-v4.1-flash-free
+          USE_GITHUB_TOKEN: "false"
+          MENTIONS: "/opencode,/oc"
+        run: opencode github run
