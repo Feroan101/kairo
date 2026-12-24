@@ -1,10 +1,9 @@
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type ContainerExit, ContainerManager } from "../src/container-manager.ts";
-import { harnessFiles, readHarnessEvents } from "../src/harness.ts";
-import { readFile } from "node:fs/promises";
+import { harnessFiles } from "../src/harness.ts";
 import type { ContainerSpec } from "../src/runtime/types.ts";
 import { WorkspaceManager } from "../src/workspace.ts";
 import { assignment, FakeRuntime, IDS, silentLogger, waitFor } from "./support.ts";

@@ -32,10 +32,13 @@ const RESULT_FILE = "result.json";
 
 export const DEFAULT_GENERATION_INTERRUPT_GRACE_SECONDS = 2;
 
+export const CONTROL_CONTAINER_DIRECTORY = "/kairo-control";
+
 export interface HarnessFiles {
   hostDirectory: string;
   hostInput: string;
   hostEvents: string;
+  hostControlDirectory: string;
   hostCommands: string;
   hostResult: string;
   containerInput: string;
@@ -46,15 +49,17 @@ export interface HarnessFiles {
 
 export function harnessFiles(workspacePath: string): HarnessFiles {
   const hostDirectory = join(workspacePath, HARNESS_DIRECTORY);
+  const hostControlDirectory = `${workspacePath}.control`;
   return {
     hostDirectory,
     hostInput: join(hostDirectory, INPUT_FILE),
     hostEvents: join(hostDirectory, EVENTS_FILE),
-    hostCommands: join(hostDirectory, COMMANDS_FILE),
+    hostControlDirectory,
+    hostCommands: join(hostControlDirectory, COMMANDS_FILE),
     hostResult: join(hostDirectory, RESULT_FILE),
     containerInput: `/workspace/${HARNESS_DIRECTORY}/${INPUT_FILE}`,
     containerEvents: `/workspace/${HARNESS_DIRECTORY}/${EVENTS_FILE}`,
-    containerCommands: `/workspace/${HARNESS_DIRECTORY}/${COMMANDS_FILE}`,
+    containerCommands: `${CONTROL_CONTAINER_DIRECTORY}/${COMMANDS_FILE}`,
     containerResult: `/workspace/${HARNESS_DIRECTORY}/${RESULT_FILE}`,
   };
 }
@@ -91,8 +96,8 @@ export async function prepareHarnessExecution(input: {
     mode: 0o600,
   });
   await chownIfRoot(files.hostInput, input.containerUser);
+  await mkdir(files.hostControlDirectory, { recursive: true, mode: 0o700 });
   await writeFile(files.hostCommands, "", { mode: 0o600 });
-  await chownIfRoot(files.hostCommands, input.containerUser);
   if (assignment.generationInterruptRequestedAt) {
     await appendHarnessCommand(files.hostCommands, {
       schemaVersion: HARNESS_EXECUTION_SCHEMA_VERSION,

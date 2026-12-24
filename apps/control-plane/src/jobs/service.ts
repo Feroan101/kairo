@@ -897,10 +897,24 @@ export async function requestJobGenerationInterrupt(
         generationInterruptRequestedAt: now,
         generationInterruptReason: reason,
       })
-      .where(and(eq(jobs.id, job.id), isNull(jobs.generationInterruptRequestedAt)))
+      .where(
+        and(
+          eq(jobs.id, job.id),
+          isNull(jobs.generationInterruptRequestedAt),
+          isNull(jobs.cancellationRequestedAt),
+        ),
+      )
       .returning();
     if (!updated) {
-      throw new HttpError(409, "JOB_INTERRUPTION_CONFLICT", "Job changed concurrently");
+      const [latest] = await tx.select().from(jobs).where(eq(jobs.id, job.id)).limit(1);
+      if (!latest) {
+        return undefined;
+      }
+      return {
+        row: latest,
+        changed: false,
+        notifyWorker: isActiveJobStatus(latest.status) && latest.leaseId !== null,
+      };
     }
     return { row: updated, changed: true, notifyWorker: true };
   });

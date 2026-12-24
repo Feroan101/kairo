@@ -1,4 +1,4 @@
-import type { Container, ContainerInfo, ContainerInspectInfo } from "dockerode";
+import type { Container, ContainerInfo, ContainerInspectInfo, MountSettings } from "dockerode";
 import Dockerode from "dockerode";
 import type { DockerConnection } from "../config.ts";
 import { errorMessage, RuntimeError } from "./errors.ts";
@@ -235,14 +235,27 @@ export class DockerRuntime implements RuntimeBackend {
           AutoRemove: false,
           Mounts: [
             {
-              Type: "bind",
+              Type: "bind" as const,
               Source: spec.workspace.hostPath,
               Target: spec.workspace.containerPath,
               ReadOnly: spec.workspace.readOnly,
               BindOptions: {
-                Propagation: "rprivate",
+                Propagation: "rprivate" as const,
               },
             },
+            ...(spec.controlChannel
+              ? ([
+                  {
+                    Type: "bind" as const,
+                    Source: spec.controlChannel.hostPath,
+                    Target: spec.controlChannel.containerPath,
+                    ReadOnly: true,
+                    BindOptions: {
+                      Propagation: "rprivate" as const,
+                    },
+                  },
+                ] satisfies MountSettings[])
+              : []),
           ],
           CapDrop: ["ALL"],
           CapAdd: [],

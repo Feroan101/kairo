@@ -204,7 +204,9 @@ export const WorkerJobAssignmentSchema = Type.Object(
     generationInterruptReason: NullableStringSchema,
     execution: Type.Optional(HarnessExecutionSpecSchema),
     providerCredential: Type.Optional(Type.Union([HarnessProviderCredentialSchema, Type.Null()])),
-    providerCredentials: Type.Optional(Type.Array(HarnessProviderCredentialSchema, { maxItems: 8 })),
+    providerCredentials: Type.Optional(
+      Type.Array(HarnessProviderCredentialSchema, { maxItems: 8 }),
+    ),
   },
   { additionalProperties: false, description: "Active job assignment delivered to a worker." },
 );

@@ -123,7 +123,9 @@ class StandaloneHarness:
             return self._registry.names
         return ()
 
-    async def run(self, config: ExecutionConfig, *, commands_file: str | None = None) -> StandaloneRunResult:
+    async def run(
+        self, config: ExecutionConfig, *, commands_file: str | None = None
+    ) -> StandaloneRunResult:
         sink = _CollectingEventSink(self._event_sink)
         tool_registry = ToolRegistry(self._tools)
         snapshot = tool_registry.snapshot()

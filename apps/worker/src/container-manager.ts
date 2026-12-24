@@ -6,6 +6,7 @@ import type {
 import type { WorkerConfig } from "./config.ts";
 import {
   appendHarnessCommand,
+  CONTROL_CONTAINER_DIRECTORY,
   harnessCommand,
   harnessEnvironments,
   harnessFiles,
@@ -430,6 +431,7 @@ export class ContainerManager {
     for (const [key, value] of Object.entries(providerEnvironment)) {
       environment[key] = value;
     }
+    const files = harnessFiles(workspacePath);
     return {
       jobId: assignment.jobId,
       organizationId: assignment.organizationId,
@@ -437,17 +439,17 @@ export class ContainerManager {
       agentId: assignment.agentId,
       workerId,
       image: this.config.runtimeImage,
-      command: harnessCommand(
-        this.config.containerCommand,
-        harnessFiles(workspacePath),
-        assignment,
-      ),
+      command: harnessCommand(this.config.containerCommand, files, assignment),
       environment,
       user: `${this.config.containerUser.uid}:${this.config.containerUser.gid}`,
       workspace: {
         hostPath: workspacePath,
         containerPath: WORKSPACE_DESTINATION,
         readOnly: false,
+      },
+      controlChannel: {
+        hostPath: files.hostControlDirectory,
+        containerPath: CONTROL_CONTAINER_DIRECTORY,
       },
       resources: {
         cpuCores: this.config.cpuCores,

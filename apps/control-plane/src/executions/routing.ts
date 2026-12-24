@@ -302,7 +302,8 @@ export async function resolveTaskRoute(
     .filter((candidate) => candidate.providerConnectionId !== null)
     .sort((left, right) => right.score - left.score || left.model.localeCompare(right.model));
 
-  if (manualConnectionId || manualProvider || manualModel) {
+  const manualSelection = Boolean(manualConnectionId || manualProvider || manualModel);
+  if (manualSelection) {
     const manualCandidates = ranked.filter((candidate) => {
       if (manualConnectionId && candidate.providerConnectionId !== manualConnectionId) {
         return false;
@@ -316,10 +317,23 @@ export async function resolveTaskRoute(
       return true;
     });
     if (manualCandidates.length === 0) {
-      warnings.push("Manual model selection is not available in the provider registry.");
-    } else {
-      ranked = manualCandidates;
+      const reason = "Manual model selection is not available in the provider registry.";
+      return {
+        mode: "manual",
+        taskKind: analysis.kind,
+        analysis,
+        agent: agent ? { id: agent.id, name: agent.name, status: agent.status } : null,
+        provider: manualProvider,
+        model: manualModel,
+        providerConnectionId: manualConnectionId,
+        primary: null,
+        fallbacks: [],
+        reason,
+        compatible: false,
+        warnings: [reason, ...warnings],
+      };
     }
+    ranked = manualCandidates;
   } else if (agent) {
     const configured = agent.configuration ?? {};
     const configuredProvider = configured.modelProvider ?? null;
@@ -332,7 +346,16 @@ export async function resolveTaskRoute(
         (!configuredConnectionId || candidate.providerConnectionId === configuredConnectionId),
     );
     if (matching.length > 0) {
-      ranked = matching;
+      const primaryMatch = matching[0];
+      const alternates = ranked.filter(
+        (candidate) =>
+          !(
+            candidate.provider === primaryMatch?.provider &&
+            candidate.model === primaryMatch?.model &&
+            candidate.providerConnectionId === primaryMatch?.providerConnectionId
+          ),
+      );
+      ranked = [...matching, ...alternates];
     } else if (configuredModel || configuredProvider) {
       warnings.push("Agent model is unavailable; Kairo selected an available model instead.");
     }
@@ -369,18 +392,16 @@ export async function resolveTaskRoute(
     "Provider registry does not expose cost or latency metadata; selection uses capability and connection health signals.",
   );
 
-  const manualSelection = Boolean(
-    input.manual?.agentId || manualProvider || manualModel || manualConnectionId,
-  );
+  const manualModelSelection = Boolean(manualProvider || manualModel || manualConnectionId);
   const reason =
-    manualSelection && primary
+    manualModelSelection && primary
       ? "Using your manual selection for this task."
       : primary
         ? `Selected ${primary.model} from ${primary.provider} for ${analysis.kind} work (${primary.reason}).`
         : "No available execution model found.";
 
   return {
-    mode: manualSelection ? "manual" : "automatic",
+    mode: manualModelSelection ? "manual" : "automatic",
     taskKind: analysis.kind,
     analysis,
     agent: agent ? { id: agent.id, name: agent.name, status: agent.status } : null,

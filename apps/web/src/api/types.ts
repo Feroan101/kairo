@@ -113,26 +113,37 @@ export interface ProviderModel {
 }
 
 export interface TaskRouteCandidate {
-  agentId: string;
-  name: string;
-  description: string | null;
-  provider: string | null;
-  model: string | null;
+  provider: string;
+  model: string;
+  displayName: string;
+  providerConnectionId: string | null;
+  capabilities: {
+    streaming: boolean;
+    toolCalls: boolean;
+    structuredOutput: boolean;
+  };
   score: number;
   reason: string;
-  capabilities: string[];
+  warnings: string[];
 }
 
 export interface TaskRouteResult {
   mode: "automatic" | "manual";
   taskKind: "research" | "coding" | "writing" | "creative" | "general";
-  agent: { id: string; name: string; status: AgentStatus; description: string | null } | null;
+  analysis: {
+    kind: "research" | "coding" | "writing" | "creative" | "general";
+    complexity: "simple" | "moderate" | "complex";
+    requiresTools: boolean;
+    estimatedContextTokens: number;
+    requiredCapabilities: Array<"tools" | "streaming" | "structured_output">;
+  };
+  agent: { id: string; name: string; status: AgentStatus } | null;
   provider: string | null;
   model: string | null;
   providerConnectionId: string | null;
+  primary: TaskRouteCandidate | null;
+  fallbacks: TaskRouteCandidate[];
   reason: string;
   compatible: boolean;
   warnings: string[];
-  capabilities: string[];
-  candidates: TaskRouteCandidate[];
 }

@@ -61,12 +61,14 @@ describe("worker harness integration", () => {
       "--events-file",
       "/workspace/.kairo/events.jsonl",
       "--commands-file",
-      "/workspace/.kairo/commands.jsonl",
+      "/kairo-control/commands.jsonl",
       "--result-file",
       "/workspace/.kairo/result.json",
       "--interrupt-grace-seconds",
       "2",
     ]);
+    expect(files.hostCommands.startsWith(`${workspacePath}/`)).toBe(false);
+    expect(files.hostControlDirectory).toBe(`${workspacePath}.control`);
   });
 
   it("appends durable generation interrupt commands", async () => {

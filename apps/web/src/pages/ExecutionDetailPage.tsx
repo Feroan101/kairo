@@ -97,6 +97,7 @@ const ACTIVE_STATUSES = [
   "running",
   "waiting_for_tool",
   "waiting_for_user",
+  "cancelling",
   "recovering",
 ] as const;
 const INTERRUPT_WINDOW_MS = 1500;
@@ -149,7 +150,7 @@ export function ExecutionDetailPage() {
       api<Execution>(`/v1/organizations/${orgId}/executions/${executionId}/interrupt`, {
         method: "POST",
         token,
-        body: JSON.stringify({}),
+        body: JSON.stringify({ scope: "generation", reason: "user_interrupt" }),
       }),
     onSuccess: async () => {
       setInterruptMessage("Generation interrupted. Press Esc again to stop the task.");
@@ -230,12 +231,12 @@ export function ExecutionDetailPage() {
         setInterruptArmed(false);
         setInterruptMessage(null);
       }, INTERRUPT_WINDOW_MS);
-      if (e.status !== "waiting_for_user" && !interrupt.isPending) interrupt.mutate();
+      if (e?.status !== "waiting_for_user" && !interrupt.isPending) interrupt.mutate();
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canCancel, cancel, interrupt, interruptArmed]);
+  }, [canCancel, cancel, interrupt, interruptArmed, e?.status]);
   const completed = eventList.find((ev) => ev.type === "execution.completed");
   const failed = eventList.find(
     (ev) => ev.type === "execution.failed" || ev.type === "execution.cancelled",

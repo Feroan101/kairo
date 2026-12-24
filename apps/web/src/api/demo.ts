@@ -5,6 +5,7 @@ import type {
   Organization,
   ProviderConnection,
   ProviderModel,
+  TaskRouteCandidate,
   TaskRouteResult,
   User,
   Worker,
@@ -63,6 +64,16 @@ type DemoState = {
 };
 
 const STORAGE_KEY = "kairo.demo.state.v1";
+
+class ApiError extends Error {
+  code: string;
+  status: number;
+  constructor(error: { code: string; message: string }, status: number) {
+    super(error.message);
+    this.code = error.code;
+    this.status = status;
+  }
+}
 
 function minutesAgo(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
@@ -533,25 +544,6 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
-function capabilitiesFor(
-  provider: string | null,
-  model: string | null,
-  state: DemoState,
-): string[] {
-  const match = state.models.find(
-    (m) =>
-      m.modelId === model &&
-      state.providers.some((p) => p.id === m.providerConnectionId && p.type === provider),
-  );
-  if (!match) return [];
-  const result: string[] = [];
-  const caps = record(match.capabilities);
-  if (caps.tools === true) result.push("tool calls");
-  if (caps.vision === true) result.push("vision");
-  if (typeof caps.context === "number") result.push(`${Math.round(caps.context / 1000)}k context`);
-  return result;
-}
-
 function classify(task: string): TaskRouteResult["taskKind"] {
   const value = task.toLowerCase();
   if (
@@ -610,45 +602,77 @@ function resolveRoute(
   if (!provider || !model) warnings.push("No provider/model is configured for this selection.");
   else if (!connection) warnings.push(`No active ${provider} connection is configured.`);
   else if (!discovered) warnings.push(`${model} is not available through ${provider}.`);
-  const candidates = state.agents.map((agent) => {
-    const config = record(agent.configuration);
+  const candidateCapabilities = (modelRecord: ProviderModel | null | undefined) => {
+    const caps = record(modelRecord?.capabilities);
     return {
-      agentId: agent.id,
-      name: agent.name,
-      description: agent.description,
-      provider: string(config.modelProvider) || null,
-      model: string(config.model) || null,
-      score: scoreAgent(agent, kind),
-      reason:
-        scoreAgent(agent, kind) > 4
-          ? `Strong match for ${kind} work.`
-          : "Available for general tasks.",
-      capabilities: Array.isArray(config.capabilities)
-        ? (config.capabilities as unknown[]).filter((c): c is string => typeof c === "string")
-        : [],
+      streaming: caps.streaming !== false,
+      toolCalls: caps.tools === true,
+      structuredOutput: caps.structured_output === true,
     };
-  });
+  };
+  const primary: TaskRouteCandidate | null =
+    provider && model && warnings.length === 0 && connection
+      ? {
+          provider,
+          model,
+          displayName: discovered?.displayName || model,
+          providerConnectionId: connection.id,
+          capabilities: candidateCapabilities(discovered),
+          score: 10,
+          reason: `Selected for ${kind} work.`,
+          warnings: [],
+        }
+      : null;
+  const fallbacks: TaskRouteCandidate[] = connection
+    ? state.models
+        .filter(
+          (m) => m.available && m.providerConnectionId === connection.id && m.modelId !== model,
+        )
+        .sort((a, b) => a.modelId.localeCompare(b.modelId))
+        .slice(0, 3)
+        .map((m) => ({
+          provider: connection.type,
+          model: m.modelId,
+          displayName: m.displayName || m.modelId,
+          providerConnectionId: connection.id,
+          capabilities: candidateCapabilities(m),
+          score: 5,
+          reason: "Compatible fallback model.",
+          warnings: [],
+        }))
+    : [];
+  const complexity = task.length > 240 ? "complex" : task.length > 80 ? "moderate" : "simple";
+  const requiresTools = /(code|build|implement|debug|refactor|test|fix|repository|file)/.test(
+    task.toLowerCase(),
+  );
   return {
-    mode: manual ? "manual" : "automatic",
+    mode:
+      manual?.provider || manual?.model || manual?.providerConnectionId ? "manual" : "automatic",
     taskKind: kind,
+    analysis: {
+      kind,
+      complexity,
+      requiresTools,
+      estimatedContextTokens: Math.max(1, Math.ceil(task.length * 1.3)),
+      requiredCapabilities: requiresTools ? ["tools"] : [],
+    },
     agent: selected
       ? {
           id: selected.id,
           name: selected.name,
           status: selected.status,
-          description: selected.description,
         }
       : null,
     provider,
     model,
     providerConnectionId: connection?.id ?? null,
+    primary,
+    fallbacks,
     reason: manual
       ? "You chose this agent, provider, and model for the task."
       : `Kairo matched this ${kind} task to ${selected?.name ?? "the best available agent"}.`,
     compatible: warnings.length === 0,
     warnings,
-    capabilities: capabilitiesFor(provider, model, state),
-    candidates,
   };
 }
 
@@ -845,14 +869,39 @@ export async function demoApi<T>(
       return respond({ events: state.events[id] ?? [] } as T);
     }
     if (resource === "executions" && id && action === "interrupt" && method === "POST") {
+      if (string(body.scope) !== "generation") {
+        throw new ApiError(
+          { code: "VALIDATION_ERROR", message: "Generation interrupt scope is required" },
+          400,
+        );
+      }
       const found = state.executions.find((e) => e.id === id);
       if (!found) throw new Error("Execution not found");
       const now = new Date().toISOString();
-      if (["queued","analysing","routing","starting","running","waiting_for_tool","recovering","waiting_for_user"].includes(found.status)) {
+      if (
+        [
+          "queued",
+          "analysing",
+          "routing",
+          "starting",
+          "running",
+          "waiting_for_tool",
+          "recovering",
+          "waiting_for_user",
+          "cancelling",
+        ].includes(found.status)
+      ) {
         found.status = "waiting_for_user";
         found.updatedAt = now;
         const events = state.events[id] ?? [];
-        events.push(makeEvent("execution.generation.interrupted", { reason: string(body.reason, "interrupted by user") }, now, "control-plane"));
+        events.push(
+          makeEvent(
+            "execution.generation.interrupted",
+            { reason: string(body.reason, "interrupted by user") },
+            now,
+            "control-plane",
+          ),
+        );
         state.events[id] = events;
         save(state);
       }

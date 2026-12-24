@@ -43,7 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mock-response", default="Kairo harness is ready.")
     parser.add_argument("--input", help="Versioned execution input file")
     parser.add_argument("--events-file", help="Append execution events to this JSON lines file")
-    parser.add_argument("--commands-file", help="Read durable execution commands from this JSON lines file")
+    parser.add_argument(
+        "--commands-file", help="Read durable execution commands from this JSON lines file"
+    )
     parser.add_argument("--result-file", help="Write the terminal execution result here")
     parser.add_argument("--interrupt-grace-seconds", type=float, default=2.0)
     return parser
@@ -101,9 +103,11 @@ def build_config_from_input(path: Path) -> ExecutionConfig:
                 stream_responses=bool(item.get("streamResponses", model["streamResponses"])),
             )
         )
+    raw_job_id = raw.get("jobId")
     config = ExecutionConfig(
         agent_id=str(raw["agentId"]),
         execution_id=uuid.UUID(str(raw["executionId"])),
+        job_id=uuid.UUID(str(raw_job_id)) if raw_job_id is not None else None,
         task=str(raw["task"]),
         system_instructions=spec.get("systemInstructions"),
         model=ModelConfig(
@@ -120,7 +124,9 @@ def build_config_from_input(path: Path) -> ExecutionConfig:
         max_model_requests=int(policy["maxModelRequests"]),
         max_tool_calls=int(policy["maxToolCalls"]),
         timeout_seconds=float(policy["timeoutSeconds"]),
-        generation_interrupt_grace_seconds=float(policy.get("generationInterruptGraceSeconds", 2.0)),
+        generation_interrupt_grace_seconds=float(
+            policy.get("generationInterruptGraceSeconds", 2.0)
+        ),
         correlation_id=uuid.UUID(str(correlation_id)) if correlation_id else None,
     )
     return config

@@ -1,8 +1,4 @@
-import type {
-  ExecutionPlan,
-  HarnessExecutionSpec,
-  HarnessModel,
-} from "@kairo/contracts";
+import type { ExecutionPlan, HarnessExecutionSpec, HarnessModel } from "@kairo/contracts";
 import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import { HttpError } from "../errors.ts";
 
@@ -13,11 +9,7 @@ const DEFAULT_MAX_TOOL_CALLS = 4;
 const DEFAULT_EXECUTION_TIMEOUT_SECONDS = 120;
 const DEFAULT_GENERATION_INTERRUPT_GRACE_SECONDS = 2;
 
-function modelFromPrimary(
-  provider: string,
-  model: string,
-  primary: HarnessModel,
-): HarnessModel {
+function modelFromPrimary(provider: string, model: string, primary: HarnessModel): HarnessModel {
   return {
     provider,
     model,
@@ -32,7 +24,7 @@ export function applyExecutionPlanToHarnessSpec(
   spec: HarnessExecutionSpec,
   plan: ExecutionPlan | null | undefined,
 ): HarnessExecutionSpec {
-  if (!plan || plan.mode !== "automatic" || plan.fallbacks.length === 0) {
+  if (plan?.mode !== "automatic" || plan.fallbacks.length === 0) {
     return spec;
   }
 

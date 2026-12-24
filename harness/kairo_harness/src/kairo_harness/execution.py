@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -44,7 +45,6 @@ from kairo_harness.errors import (
 )
 from kairo_harness.events import EventEmitter, EventSink, EventType, InMemoryEventSink
 from kairo_harness.providers.base import ModelProvider
-from collections.abc import Callable
 from kairo_harness.state import ExecutionResult, ExecutionState, ExecutionStatus, TerminalReason
 from kairo_harness.tools import (
     RegistryToolExecutor,
@@ -52,7 +52,6 @@ from kairo_harness.tools import (
     ToolExecutor,
     ToolRegistrySnapshot,
 )
-from pathlib import Path
 
 
 class GenerationInterruptedException(Exception):
@@ -409,7 +408,11 @@ class ExecutionRunner:
                     request_id=request_id,
                     chunks=[],
                     request_event_id=request_event_id,
-                    stream_metadata={"streamed": bool(stream_metadata.get("streamed")), "chunkCount": int(stream_metadata.get("chunkCount", 0)), "interrupted": True},
+                    stream_metadata={
+                        "streamed": bool(stream_metadata.get("streamed")),
+                        "chunkCount": int(stream_metadata.get("chunkCount", 0)),
+                        "interrupted": True,
+                    },
                 )
                 continue
             except asyncio.CancelledError:
@@ -418,13 +421,19 @@ class ExecutionRunner:
                         request_id=request_id,
                         chunks=[],
                         request_event_id=request_event_id,
-                        stream_metadata={"streamed": bool(stream_metadata.get("streamed")), "chunkCount": int(stream_metadata.get("chunkCount", 0)), "interrupted": True},
+                        stream_metadata={
+                            "streamed": bool(stream_metadata.get("streamed")),
+                            "chunkCount": int(stream_metadata.get("chunkCount", 0)),
+                            "interrupted": True,
+                        },
                     )
                     continue
                 self._interrupted_operation = f"model:{request_id}"
                 raise
             except ProviderError as error:
-                switched = await self._maybe_switch_fallback_model(error, request_id, request_event_id)
+                switched = await self._maybe_switch_fallback_model(
+                    error, request_id, request_event_id
+                )
                 if switched:
                     continue
                 raise
@@ -654,12 +663,30 @@ class ExecutionRunner:
                 continue
             if not isinstance(payload, dict):
                 continue
-            command_id = str(payload.get("commandId") or "")
-            command_type = str(payload.get("type") or "")
-            if not command_id or command_id in self._seen_command_ids:
+            if payload.get("schemaVersion") != "1.0.0":
+                continue
+            command_id = payload.get("commandId")
+            command_type = payload.get("type")
+            if not isinstance(command_id, str) or not command_id:
+                continue
+            if command_id in self._seen_command_ids:
                 continue
             if command_type not in {"generation.interrupt", "generation.resume"}:
                 continue
+            if payload.get("executionId") != str(self.config.execution_id):
+                continue
+            job_id = payload.get("jobId")
+            if not isinstance(job_id, str):
+                continue
+            if self.config.job_id is not None and job_id != str(self.config.job_id):
+                continue
+            requested_at = payload.get("requestedAt")
+            if not isinstance(requested_at, str) or not requested_at:
+                continue
+            if command_type == "generation.interrupt":
+                reason = payload.get("reason")
+                if reason is not None and not isinstance(reason, str):
+                    continue
             self._seen_command_ids.add(command_id)
             return payload
         return None
@@ -724,7 +751,6 @@ class ExecutionRunner:
             },
             causation_id=request_event_id,
         )
-
 
     async def _act_and_observe(
         self, call: ToolCallRequest, causation_id: str | None
@@ -928,11 +954,21 @@ class ExecutionRunner:
     def _is_fallback_eligible(self, error: ProviderError) -> bool:
         code = (error.code or "").lower()
         message = (error.message or "").lower()
-        if error.code in {"provider.rate_limited", "provider.timeout", "provider.connection", "provider.http_429"}:
+        if error.code in {
+            "provider.rate_limited",
+            "provider.timeout",
+            "provider.connection",
+            "provider.http_429",
+        }:
             return True
         if code.startswith("provider.http_5"):
             return True
-        if "context window" in message or "too many tokens" in message or "maximum context" in message or "token limit" in message:
+        if (
+            "context window" in message
+            or "too many tokens" in message
+            or "maximum context" in message
+            or "token limit" in message
+        ):
             return True
         return bool(getattr(error, "retryable", False))
 
@@ -985,7 +1021,6 @@ class ExecutionRunner:
             )
             return True
         return False
-
 
     def _add_usage(self, usage: Usage) -> None:
         for field in ("input_tokens", "output_tokens", "total_tokens"):

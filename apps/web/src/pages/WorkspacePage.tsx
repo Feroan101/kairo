@@ -18,7 +18,6 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
-import { isDemoMode } from "../api/demo";
 import type {
   Agent,
   Execution,
@@ -176,45 +175,6 @@ export function WorkspacePage() {
   const availableModels = (models.data?.models ?? []).filter((m) => m.available);
   const selectedModel = availableModels.find((m) => m.modelId === effectiveModel);
 
-  const createStarterAgent = async (resolved: TaskRouteResult) => {
-    const connection =
-      connectionList.find((p) => p.id === resolved.providerConnectionId && p.status === "active") ??
-      connectionList.find((p) => p.status === "active" && p.type === resolved.provider);
-    if (!connection)
-      throw new Error("Connect a model provider in Providers before starting a task.");
-    const discovered = await api<{ models: ProviderModel[] }>(
-      `/v1/organizations/${orgId}/providers/${connection.id}/models`,
-      { token },
-    );
-    const modelId = resolved.model || (discovered.models.find((m) => m.available)?.modelId ?? "");
-    if (!modelId) throw new Error("No available models were found for the connected provider.");
-    return api<Agent>(`/v1/organizations/${orgId}/agents`, {
-      method: "POST",
-      token,
-      body: JSON.stringify({
-        name: "General Agent",
-        description: "Created from the Kairo workspace.",
-        configuration: {
-          modelProvider: connection.type,
-          model: modelId,
-          providerConnectionId: connection.id,
-          harnessVersion: "0.1.0",
-          systemInstructions:
-            "Handle the user's task carefully. Use available tools when needed and report what you verified.",
-          capabilities: ["general", "tool-calls"],
-          modelSettings: { temperature: 0.2, maxTokens: 4096, streamResponses: true },
-          executionPolicy: {
-            maxIterations: 16,
-            maxModelRequests: 16,
-            maxToolCalls: 32,
-            timeoutSeconds: 1200,
-          },
-          memoryScope: "private",
-        },
-      }),
-    });
-  };
-
   const run = useMutation({
     mutationFn: async () => {
       const trimmed = task.trim();
@@ -233,39 +193,31 @@ export function WorkspacePage() {
             : undefined,
         }),
       });
-      if (!resolved.compatible && resolved.agent)
+      if (manual.enabled && !resolved.compatible) {
         throw new Error(resolved.warnings[0] ?? "This selection is not compatible.");
-      let agentId = resolved.agent?.id;
-      if (!agentId) {
-        const created = await createStarterAgent(resolved);
-        agentId = created.id;
-        await qc.invalidateQueries({ queryKey: ["agents", orgId] });
       }
-      const agent = await api<Agent>(`/v1/organizations/${orgId}/agents/${agentId}`, { token });
-      if (agent.status !== "active")
-        throw new Error(`${agent.name} is ${agent.status}. Choose an active agent.`);
-      if (!isDemoMode() && manual.enabled) {
-        const config = configOf(agent);
-        const nextProvider = manual.provider || asString(config.modelProvider);
-        const nextModel = manual.model || asString(config.model);
-        if (!nextProvider || !nextModel) throw new Error("Select a provider and model.");
-        if (
-          nextProvider !== asString(config.modelProvider) ||
-          nextModel !== asString(config.model)
-        ) {
-          await api<Agent>(`/v1/organizations/${orgId}/agents/${agent.id}`, {
-            method: "PATCH",
-            token,
-            body: JSON.stringify({
-              configuration: { ...config, modelProvider: nextProvider, model: nextModel },
-            }),
-          });
-        }
+      let agentId = resolved.agent?.id;
+      if (!agentId && manual.enabled && manual.agentId) {
+        agentId = manual.agentId;
+      }
+      if (manual.enabled && agentId) {
+        const agent = await api<Agent>(`/v1/organizations/${orgId}/agents/${agentId}`, { token });
+        if (agent.status !== "active")
+          throw new Error(`${agent.name} is ${agent.status}. Choose an active agent.`);
+      }
+      const payload: Record<string, unknown> = { task: trimmed };
+      if (agentId) payload.agentId = agentId;
+      if (manual.enabled && (manual.provider || manual.model)) {
+        payload.manual = {
+          ...(manual.agentId ? { agentId: manual.agentId } : {}),
+          ...(manual.provider ? { provider: manual.provider } : {}),
+          ...(manual.model ? { model: manual.model } : {}),
+        };
       }
       return api<Execution>(`/v1/organizations/${orgId}/executions`, {
         method: "POST",
         token,
-        body: JSON.stringify({ agentId, task: trimmed }),
+        body: JSON.stringify(payload),
       });
     },
     onSuccess: async (execution) => {
@@ -284,11 +236,29 @@ export function WorkspacePage() {
     : (preview?.agent?.name ?? "Best available agent");
   const shownModel = effectiveModel || "selected automatically";
   const shownProvider = effectiveProvider ? ` · ${effectiveProvider}` : "";
-  const capabilities = preview?.capabilities ?? capabilityLabels(selectedModel);
+  const capabilities = manual.enabled
+    ? capabilityLabels(selectedModel)
+    : preview?.primary
+      ? [
+          ...(preview.primary.capabilities.streaming ? ["streaming"] : []),
+          ...(preview.primary.capabilities.toolCalls ? ["tool calls"] : []),
+          ...(preview.primary.capabilities.structuredOutput ? ["structured output"] : []),
+        ]
+      : [];
   const reason = manual.enabled
     ? "You chose this agent and model for the task."
     : (preview?.reason ?? "Kairo will choose the best available agent and model.");
-  const candidates = [...(preview?.candidates ?? [])].sort((a, b) => b.score - a.score);
+  const candidates = agentList
+    .filter((a) => a.status === "active" && a.id !== preview?.agent?.id)
+    .map((a) => {
+      const config = configOf(a);
+      return {
+        agentId: a.id,
+        name: a.name,
+        provider: asString(config.modelProvider) || null,
+        model: asString(config.model) || null,
+      };
+    });
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-8">
@@ -452,7 +422,6 @@ export function WorkspacePage() {
                 <div className="mt-1 text-xs text-muted">
                   {candidate.provider ?? "unknown provider"} · {candidate.model ?? "no model"}
                 </div>
-                <div className="mt-2 line-clamp-2 text-xs text-muted/80">{candidate.reason}</div>
                 <div className="mt-3 flex items-center gap-1 text-xs text-accent">
                   Use this agent <ChevronRight size={12} />
                 </div>
@@ -542,6 +511,12 @@ export function WorkspacePage() {
                     <div className="mt-2 text-xs text-muted">
                       {preview?.reason ?? "Resolving..."}
                     </div>
+                    {preview && preview.fallbacks.length > 0 && (
+                      <div className="mt-1 text-xs text-muted">
+                        Fallbacks:{" "}
+                        {preview.fallbacks.map((f) => `${f.provider}/${f.model}`).join(", ")}
+                      </div>
+                    )}
                   </div>
                   <div className="text-xs text-muted">Other compatible agents</div>
                   {candidates

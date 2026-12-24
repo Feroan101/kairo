@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -291,7 +292,6 @@ describe("WorkerAgent", () => {
   });
 
   it("writes a generation interrupt command for a running job", async () => {
-    const { readFile } = await import("node:fs/promises");
     const { harnessFiles } = await import("../src/harness.ts");
     await startAgent();
     await launchClaimedJob();
@@ -311,7 +311,10 @@ describe("WorkerAgent", () => {
     let commands = "";
     await waitFor(() => {
       try {
-        commands = require("node:fs").readFileSync(harnessFiles(workspacePath).hostCommands, "utf8");
+        commands = require("node:fs").readFileSync(
+          harnessFiles(workspacePath).hostCommands,
+          "utf8",
+        );
       } catch {
         commands = "";
       }
@@ -357,6 +360,56 @@ describe("WorkerAgent", () => {
         return false;
       }
     });
+  });
+
+  it("delivers generation interrupts across multiple interrupt/resume cycles", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const { harnessFiles } = await import("../src/harness.ts");
+    await startAgent();
+    await launchClaimedJob();
+    const container = [...runtime.containers.values()][0];
+    const workspacePath = container?.mounts[0]?.source ?? "";
+    const files = harnessFiles(workspacePath);
+
+    const emitInterrupt = async (requestedAt: string) => {
+      transport.emit(
+        message("worker.execution.generation_interrupt", {
+          jobId: IDS.job,
+          leaseId: IDS.lease,
+          reason: "esc",
+          requestedAt,
+        }),
+      );
+      await waitFor(() => {
+        try {
+          return readFileSync(files.hostCommands, "utf8").includes(requestedAt);
+        } catch {
+          return false;
+        }
+      });
+    };
+    const emitEvent = (eventId: string, type: string) => {
+      agent.handleExecutionEvent(IDS.job, {
+        eventId,
+        type,
+        schemaVersion: "1.0.0" as const,
+        occurredAt: new Date().toISOString(),
+        correlationId: IDS.execution,
+        source: { component: "kairo-harness", instanceId: IDS.execution },
+        payload: { jobId: IDS.job },
+      });
+    };
+
+    await emitInterrupt("2026-01-02T00:00:01.000Z");
+    emitEvent("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "execution.generation.interrupted");
+    await emitInterrupt("2026-01-02T00:00:02.000Z");
+    emitEvent("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "execution.generation.resumed");
+    await emitInterrupt("2026-01-02T00:00:03.000Z");
+
+    const commands = await readFile(files.hostCommands, "utf8");
+    expect(commands).toContain("2026-01-02T00:00:01.000Z");
+    expect(commands).toContain("2026-01-02T00:00:02.000Z");
+    expect(commands).toContain("2026-01-02T00:00:03.000Z");
   });
 
   it("stops a local container after its lease expires while disconnected", async () => {

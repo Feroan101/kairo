@@ -564,7 +564,10 @@ export class WorkerAgent {
   }
 
   private async handleGenerationInterrupt(
-    payload: Extract<WorkerServerMessage, { type: "worker.execution.generation_interrupt" }>["payload"],
+    payload: Extract<
+      WorkerServerMessage,
+      { type: "worker.execution.generation_interrupt" }
+    >["payload"],
   ): Promise<void> {
     const active = this.active.get(payload.jobId);
     if (!active || active.assignment.leaseId !== payload.leaseId) {
@@ -576,10 +579,7 @@ export class WorkerAgent {
     });
   }
 
-  private queueGenerationInterrupt(
-    active: ActiveJob,
-    assignment: WorkerJobAssignment,
-  ): void {
+  private queueGenerationInterrupt(active: ActiveJob, assignment: WorkerJobAssignment): void {
     if (!assignment.generationInterruptRequestedAt) {
       return;
     }
@@ -714,6 +714,19 @@ export class WorkerAgent {
     const active = this.active.get(jobId);
     if (!active) {
       return;
+    }
+    if (
+      event.type === "execution.generation.interrupted" ||
+      event.type === "execution.generation.resumed"
+    ) {
+      active.assignment = {
+        ...active.assignment,
+        generationInterruptRequestedAt: null,
+        generationInterruptReason: null,
+      };
+      if (event.type === "execution.generation.resumed") {
+        active.pendingInterrupt = undefined;
+      }
     }
     let delivery = this.executionEventDeliveries.get(jobId);
     if (delivery && delivery.leaseId !== active.assignment.leaseId) {

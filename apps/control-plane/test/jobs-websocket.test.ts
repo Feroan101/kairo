@@ -590,7 +590,9 @@ describe("job WebSocket coordination", () => {
       type: "worker.execution.event.ack",
       payload: { eventId: resumeEvent.eventId },
     });
-    expect((await readExecution(owner.token, organization.id, execution.id)).status).toBe("running");
+    expect((await readExecution(owner.token, organization.id, execution.id)).status).toBe(
+      "running",
+    );
 
     socket.close(1000, "done");
   });

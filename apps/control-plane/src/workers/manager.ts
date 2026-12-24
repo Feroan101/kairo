@@ -26,8 +26,8 @@ import type { RawData, WebSocket } from "ws";
 import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import type { Database } from "../db/client.ts";
 import { HttpError } from "../errors.ts";
-import { applyExecutionPlanToHarnessSpec } from "../executions/harness.ts";
 import { recordExecutionEvent } from "../executions/events.ts";
+import { applyExecutionPlanToHarnessSpec } from "../executions/harness.ts";
 import { recordAuditEvent } from "../identity/service.ts";
 import { isActiveJobStatus } from "../jobs/lifecycle.ts";
 import {
@@ -218,19 +218,20 @@ export class WorkerConnectionManager {
           }
         : {}),
     };
-    const credentialsByProvider = new Map<string, HarnessProviderCredential>();
+    const credentialsByConnection = new Map<string, HarnessProviderCredential>();
 
     const resolveCredential = async (configuration: AgentConfiguration) => {
       const provider = configuration.modelProvider;
+      const connectionId = configuration.providerConnectionId;
       if (
         !assignment.credentialInjectionAllowed ||
         !provider ||
-        !configuration.providerConnectionId ||
+        !connectionId ||
         !this.providerRuntime
       ) {
         return undefined;
       }
-      const existing = credentialsByProvider.get(provider);
+      const existing = credentialsByConnection.get(connectionId);
       if (existing) {
         return existing;
       }
@@ -240,7 +241,7 @@ export class WorkerConnectionManager {
           configuration,
         });
         if (credential) {
-          credentialsByProvider.set(credential.provider, credential);
+          credentialsByConnection.set(connectionId, credential);
         }
         return credential;
       } catch (error) {
@@ -251,6 +252,7 @@ export class WorkerConnectionManager {
             executionId: assignment.job.executionId,
             organizationId: assignment.job.organizationId,
             provider,
+            providerConnectionId: connectionId,
             model: configuration.model,
           },
           "Provider credential resolution failed for execution assignment",
@@ -259,7 +261,7 @@ export class WorkerConnectionManager {
       }
     };
 
-    const providerCredential = (await resolveCredential(effectiveConfiguration)) ?? null;
+    await resolveCredential(effectiveConfiguration);
     if (plan?.mode === "automatic") {
       for (const fallback of plan.fallbacks) {
         await resolveCredential({
@@ -272,13 +274,12 @@ export class WorkerConnectionManager {
       }
     }
 
+    const credentials = [...credentialsByConnection.values()].slice(0, 8);
     return {
       ...assignmentPayloadBase(assignment),
       execution,
-      providerCredential,
-      ...(credentialsByProvider.size > 0
-        ? { providerCredentials: [...credentialsByProvider.values()] }
-        : {}),
+      providerCredential: credentials.length === 1 ? credentials[0] : null,
+      ...(credentials.length > 1 ? { providerCredentials: credentials } : {}),
     };
   }
 
@@ -719,18 +720,13 @@ export class WorkerConnectionManager {
         finishedAt: job.finishedAt?.toISOString() ?? null,
         failureCode: job.failureCode,
         cancellationRequestedAt: job.cancellationRequestedAt?.toISOString() ?? null,
-        generationInterruptRequestedAt:
-          job.generationInterruptRequestedAt?.toISOString() ?? null,
+        generationInterruptRequestedAt: job.generationInterruptRequestedAt?.toISOString() ?? null,
       }),
     );
   }
 
   private sendGenerationInterrupt(connection: ActiveConnection, job: JobSummary): void {
-    if (
-      !isActiveJobStatus(job.status) ||
-      !job.generationInterruptRequestedAt ||
-      !job.leaseId
-    ) {
+    if (!isActiveJobStatus(job.status) || !job.generationInterruptRequestedAt || !job.leaseId) {
       return;
     }
     this.send(

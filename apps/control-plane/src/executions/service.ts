@@ -8,10 +8,11 @@ import type {
 import { EXECUTION_PLAN_SCHEMA_VERSION } from "@kairo/contracts";
 import { Value } from "@sinclair/typebox/value";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { createAgent, getAgent } from "../agents/service.ts";
+import { validateAgentConfiguration } from "../agents/configuration.ts";
+import { getAgent } from "../agents/service.ts";
 import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import type { Database } from "../db/client.ts";
-import { executions, jobs } from "../db/schema.ts";
+import { agents, auditEvents, executions, jobs } from "../db/schema.ts";
 import { HttpError, notFound } from "../errors.ts";
 import { getOrganizationForUser, recordAuditEvent } from "../identity/service.ts";
 import { type JobRequirements, JobRequirementsSchema } from "../jobs/requirements.ts";
@@ -37,6 +38,7 @@ type ExecutionRow = typeof executions.$inferSelect;
 const UUID_PATTERN =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const FAILURE_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const STARTER_AGENT_DESCRIPTION = "Automatically created by Kairo for task-only executions.";
 
 export interface ExecutionSummary {
   id: string;
@@ -104,6 +106,7 @@ function toModelSelection(
 function buildExecutionPlan(
   route: RouteTaskResult,
   primary: NonNullable<RouteTaskResult["primary"]>,
+  selectedAgentId: string,
 ): ExecutionPlan {
   return {
     schemaVersion: EXECUTION_PLAN_SCHEMA_VERSION,
@@ -112,7 +115,7 @@ function buildExecutionPlan(
     complexity: route.analysis.complexity as ExecutionComplexity,
     requiresTools: route.analysis.requiresTools,
     estimatedContextTokens: route.analysis.estimatedContextTokens,
-    selectedAgentId: route.agent?.id ?? null,
+    selectedAgentId,
     primary: toModelSelection(primary),
     fallbacks: route.fallbacks.map(toModelSelection),
     reason: route.reason,
@@ -171,6 +174,9 @@ export async function createExecution(
     ...input.manual,
     ...(input.agentId ? { agentId: input.manual?.agentId ?? input.agentId } : {}),
   };
+  const hasManualModelSelection = Boolean(
+    manual.provider || manual.model || manual.providerConnectionId,
+  );
   const hasManualSelection = Boolean(
     manual.agentId || manual.provider || manual.model || manual.providerConnectionId,
   );
@@ -182,6 +188,13 @@ export async function createExecution(
   });
   const primary = route.primary;
   if (!primary) {
+    if (hasManualModelSelection) {
+      throw new HttpError(
+        409,
+        "MANUAL_MODEL_UNAVAILABLE",
+        route.warnings[0] ?? "Manual model selection is not available",
+      );
+    }
     throw new HttpError(
       409,
       "NO_AVAILABLE_MODEL",
@@ -189,63 +202,101 @@ export async function createExecution(
     );
   }
 
-  let agent = route.agent
+  const resolvedAgent = route.agent
     ? await getAgent(database, input.organizationId, route.agent.id)
     : undefined;
-  if (route.agent && !agent) {
+  if (route.agent && !resolvedAgent) {
     throw notFound("Agent not found");
   }
-  if (agent && agent.status !== "active") {
+  if (resolvedAgent && resolvedAgent.status !== "active") {
     throw new HttpError(409, "AGENT_NOT_ACTIVE", "Agent is not active");
   }
-  if (!agent) {
-    const complexity = route.analysis.complexity;
+
+  const row = await database.db.transaction(async (tx) => {
+    let agentId = resolvedAgent?.id;
+    let agentConfiguration = resolvedAgent?.configuration;
+    if (!agentId || !agentConfiguration) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${input.organizationId} || ':starter-agent'))`,
+      );
+      const [existing] = await tx
+        .select()
+        .from(agents)
+        .where(
+          and(
+            eq(agents.organizationId, input.organizationId),
+            eq(agents.description, STARTER_AGENT_DESCRIPTION),
+            eq(agents.status, "active"),
+          ),
+        )
+        .limit(1);
+      let starter = existing;
+      if (!starter) {
+        const complexity = route.analysis.complexity;
+        const starterConfiguration = validateAgentConfiguration({
+          modelProvider: primary.provider,
+          model: primary.model,
+          harnessVersion: "0.1.0",
+          providerConnectionId: primary.providerConnectionId ?? undefined,
+          systemInstructions: `You are Kairo's ${route.taskKind} execution agent. Complete the user's task carefully and report what you did.`,
+          modelSettings: {
+            streamResponses: primary.capabilities.streaming,
+            timeoutSeconds: 30,
+          },
+          executionPolicy: {
+            maxIterations: complexity === "complex" ? 12 : 8,
+            maxModelRequests: complexity === "complex" ? 12 : 8,
+            maxToolCalls: route.analysis.requiresTools ? 6 : 0,
+            timeoutSeconds: complexity === "complex" ? 300 : 180,
+          },
+        });
+        const [created] = await tx
+          .insert(agents)
+          .values({
+            organizationId: input.organizationId,
+            createdByUserId: input.requestedByUserId,
+            name: "Kairo Starter Agent",
+            description: STARTER_AGENT_DESCRIPTION,
+            status: "active",
+            configuration: starterConfiguration,
+          })
+          .returning();
+        if (!created) {
+          throw new Error("Failed to create starter agent");
+        }
+        await tx.insert(auditEvents).values({
+          action: "agent.created",
+          actorUserId: input.requestedByUserId,
+          organizationId: input.organizationId,
+          targetType: "agent",
+          targetId: created.id,
+        });
+        starter = created;
+      }
+      agentId = starter.id;
+      agentConfiguration = starter.configuration;
+    }
+
     const configuration: AgentConfiguration = {
+      ...agentConfiguration,
       modelProvider: primary.provider,
       model: primary.model,
       providerConnectionId: primary.providerConnectionId ?? undefined,
-      systemInstructions: `You are Kairo's ${route.taskKind} execution agent. Complete the user's task carefully and report what you did.`,
       modelSettings: {
-        streamResponses: primary.capabilities.streaming,
-        timeoutSeconds: 30,
-      },
-      executionPolicy: {
-        maxIterations: complexity === "complex" ? 12 : 8,
-        maxModelRequests: complexity === "complex" ? 12 : 8,
-        maxToolCalls: route.analysis.requiresTools ? 6 : 0,
-        timeoutSeconds: complexity === "complex" ? 300 : 180,
+        ...agentConfiguration.modelSettings,
+        ...(agentConfiguration.modelSettings?.streamResponses === false
+          ? {}
+          : { streamResponses: primary.capabilities.streaming }),
       },
     };
-    agent = await createAgent(database, {
-      organizationId: input.organizationId,
-      createdByUserId: input.requestedByUserId,
-      name: `Kairo ${route.taskKind} Agent`,
-      description: `Automatically created for ${route.taskKind} tasks.`,
-      configuration,
-    });
-  }
+    const executionPlan = buildExecutionPlan(route, primary, agentId);
+    const harnessSpec = normalizeHarnessExecution(configuration, executionPlan);
 
-  const configuration: AgentConfiguration = {
-    ...agent.configuration,
-    modelProvider: primary.provider,
-    model: primary.model,
-    providerConnectionId: primary.providerConnectionId ?? undefined,
-    modelSettings: {
-      ...agent.configuration.modelSettings,
-      ...(agent.configuration.modelSettings?.streamResponses === false
-        ? {}
-        : { streamResponses: primary.capabilities.streaming }),
-    },
-  };
-  const executionPlan = buildExecutionPlan(route, primary);
-  const harnessSpec = normalizeHarnessExecution(configuration, executionPlan);
-
-  const row = await database.db.transaction(async (tx) => {
     const [execution] = await tx
       .insert(executions)
       .values({
         organizationId: input.organizationId,
-        agentId: agent.id,
+        agentId,
         requestedByUserId: input.requestedByUserId,
         task,
         correlationId: input.correlationId ?? null,
@@ -263,7 +314,7 @@ export async function createExecution(
       .values({
         organizationId: input.organizationId,
         executionId: execution.id,
-        agentId: agent.id,
+        agentId,
         status: "queued",
         requiredCapabilities,
         maxAttempts: DEFAULT_JOB_MAX_ATTEMPTS,
@@ -273,36 +324,38 @@ export async function createExecution(
       throw new Error("Failed to create execution job");
     }
 
-    return { execution, job };
-  });
+    await tx.insert(auditEvents).values([
+      {
+        action: "execution.created",
+        actorUserId: input.requestedByUserId,
+        organizationId: input.organizationId,
+        targetType: "execution",
+        targetId: execution.id,
+      },
+      {
+        action: "execution.analysed",
+        actorUserId: input.requestedByUserId,
+        organizationId: input.organizationId,
+        targetType: "execution",
+        targetId: execution.id,
+      },
+      {
+        action: "execution.routed",
+        actorUserId: input.requestedByUserId,
+        organizationId: input.organizationId,
+        targetType: "execution",
+        targetId: execution.id,
+      },
+      {
+        action: "job.queued",
+        actorUserId: input.requestedByUserId,
+        organizationId: input.organizationId,
+        targetType: "job",
+        targetId: job.id,
+      },
+    ]);
 
-  await recordAuditEvent(database, {
-    action: "execution.created",
-    actorUserId: input.requestedByUserId,
-    organizationId: input.organizationId,
-    targetType: "execution",
-    targetId: row.execution.id,
-  });
-  await recordAuditEvent(database, {
-    action: "execution.analysed",
-    actorUserId: input.requestedByUserId,
-    organizationId: input.organizationId,
-    targetType: "execution",
-    targetId: row.execution.id,
-  });
-  await recordAuditEvent(database, {
-    action: "execution.routed",
-    actorUserId: input.requestedByUserId,
-    organizationId: input.organizationId,
-    targetType: "execution",
-    targetId: row.execution.id,
-  });
-  await recordAuditEvent(database, {
-    action: "job.queued",
-    actorUserId: input.requestedByUserId,
-    organizationId: input.organizationId,
-    targetType: "job",
-    targetId: row.job.id,
+    return { execution, job };
   });
 
   return summarize(row.execution);

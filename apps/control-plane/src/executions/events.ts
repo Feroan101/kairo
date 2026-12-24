@@ -102,6 +102,10 @@ export async function recordExecutionEvent(
 
     let transition: string | undefined;
     if (input.event.type === GENERATION_INTERRUPT_EVENT) {
+      await transaction
+        .update(jobs)
+        .set({ generationInterruptRequestedAt: null, generationInterruptReason: null })
+        .where(and(eq(jobs.id, input.jobId), eq(jobs.organizationId, input.organizationId)));
       const updated = await transaction
         .update(executions)
         .set({ status: "waiting_for_user" })
@@ -115,6 +119,10 @@ export async function recordExecutionEvent(
         .returning({ id: executions.id });
       transition = updated.length > 0 ? "execution.waiting_for_user" : undefined;
     } else if (input.event.type === GENERATION_RESUMED_EVENT) {
+      await transaction
+        .update(jobs)
+        .set({ generationInterruptRequestedAt: null, generationInterruptReason: null })
+        .where(and(eq(jobs.id, input.jobId), eq(jobs.organizationId, input.organizationId)));
       const updated = await transaction
         .update(executions)
         .set({ status: "running" })
