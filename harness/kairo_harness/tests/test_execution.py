@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from uuid import uuid4
 
 import pytest
-from kairo_harness.config import ExecutionConfig
+from kairo_harness.config import ExecutionConfig, ModelConfig
 from kairo_harness.domain import ModelRequest, ModelResponse, ToolResult, ToolSpec
 from kairo_harness.errors import ProviderError
 from kairo_harness.events import EventType, InMemoryEventSink
@@ -296,3 +296,138 @@ def test_unexpected_harness_error_returns_structured_failure() -> None:
     assert result.error is not None
     assert result.error.code == "execution.unexpected"
     assert "boom" not in str(result)
+
+
+def test_provider_fallback_switches_model_after_retryable_error() -> None:
+    class FailingThenSucceedingProvider(MockProvider):
+        def __init__(self) -> None:
+            super().__init__([response("fallback answer")])
+            self.calls: list[str] = []
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.requests.append(request.model_copy(deep=True))
+            self.calls.append(request.model or "")
+            if request.model == "model-a":
+                raise ProviderError("temporary", code="provider.http_503", retryable=True)
+            return await super().complete(request)
+
+    config = make_config(provider="mock", model="model-a")
+    config.fallback_models = [ModelConfig(provider="mock", model="model-b")]
+    sink = InMemoryEventSink()
+    provider = FailingThenSucceedingProvider()
+    result = asyncio.run(
+        ExecutionRunner(
+            config,
+            provider,
+            ScriptedToolExecutor(),
+            sink,
+            provider_resolver=lambda _: provider,
+        ).run()
+    )
+
+    assert result.status == ExecutionStatus.COMPLETED
+    assert result.output == "fallback answer"
+    assert provider.calls == ["model-a", "model-b"]
+    fallback_events = [e for e in sink.events if e.type == "model.fallback"]
+    assert len(fallback_events) == 1
+    assert fallback_events[0].payload["fromModel"] == "model-a"
+    assert fallback_events[0].payload["toModel"] == "model-b"
+
+
+def test_read_command_rejects_forged_and_malformed_commands(tmp_path) -> None:
+    config = make_config()
+    config.job_id = uuid4()
+    sink = InMemoryEventSink()
+    commands = tmp_path / "commands.jsonl"
+    base = {
+        "schemaVersion": "1.0.0",
+        "commandId": "cmd-valid",
+        "type": "generation.interrupt",
+        "jobId": str(config.job_id),
+        "executionId": str(config.execution_id),
+        "requestedAt": "2026-01-02T00:00:00Z",
+        "reason": "esc",
+    }
+    forged = [
+        {**base, "schemaVersion": "0.9.0"},
+        {**base, "executionId": str(uuid4())},
+        {**base, "jobId": str(uuid4())},
+        {**base, "jobId": None},
+        {**base, "commandId": ""},
+        {**base, "requestedAt": 123},
+        {**base, "reason": {"nested": "object"}},
+        {**base, "type": "execution.cancel"},
+    ]
+    commands.write_text(
+        "\n".join(json.dumps(entry) for entry in forged) + "\n" + json.dumps(base) + "\n",
+        encoding="utf-8",
+    )
+    runner = ExecutionRunner(
+        config,
+        MockProvider([response("done")]),
+        ScriptedToolExecutor(),
+        sink,
+        commands_file=str(commands),
+    )
+
+    assert runner._read_command() == base
+    assert runner._read_command() is None
+    assert sink.events == []
+
+
+def test_generation_interrupt_preserves_state_and_resumes(tmp_path) -> None:
+    class InterruptibleProvider(MockProvider):
+        def __init__(self) -> None:
+            super().__init__([response("done after interrupt")])
+            self.started = asyncio.Event()
+            self.cancelled = False
+            self.calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.requests.append(request.model_copy(deep=True))
+            self.calls += 1
+            if self.calls == 1:
+                self.started.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    raise
+                return response("never")
+            return await super().complete(request)
+
+        async def cancel(self, request: ModelRequest) -> bool:
+            self.cancelled = True
+            return True
+
+    config = make_config()
+    config.job_id = uuid4()
+    config.generation_interrupt_grace_seconds = 0.01
+    sink = InMemoryEventSink()
+    provider = InterruptibleProvider()
+    commands = tmp_path / "commands.jsonl"
+    commands.write_text("", encoding="utf-8")
+    runner = ExecutionRunner(
+        config, provider, ScriptedToolExecutor(), sink, commands_file=str(commands)
+    )
+
+    async def scenario():
+        task = asyncio.create_task(runner.run())
+        await provider.started.wait()
+        commands.write_text(
+            '{"schemaVersion":"1.0.0","commandId":"cmd-1","type":"generation.interrupt",'
+            f'"jobId":"{config.job_id}","executionId":"{config.execution_id}",'
+            '"requestedAt":"2026-01-02T00:00:00Z","reason":"esc"}\n'
+        )
+        return await asyncio.wait_for(task, timeout=5)
+
+    result = asyncio.run(scenario())
+
+    assert result.status == ExecutionStatus.COMPLETED
+    assert result.output == "done after interrupt"
+    assert provider.cancelled is True
+    types = [event.type for event in sink.events]
+    assert "execution.generation.interrupted" in types
+    assert "execution.generation.resumed" in types
+    assert types.index("execution.generation.interrupted") < types.index(
+        "execution.generation.resumed"
+    )

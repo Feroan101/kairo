@@ -4,10 +4,23 @@ import { HttpError } from "../errors.ts";
 export type ExecutionStatus = (typeof executionStatus.enumValues)[number];
 
 export const EXECUTION_TRANSITIONS: Record<ExecutionStatus, readonly ExecutionStatus[]> = {
-  queued: ["starting", "running", "failed", "cancelled"],
-  starting: ["running", "failed", "cancelled"],
-  running: ["completed", "failed", "cancelled", "recovering"],
-  recovering: ["running", "failed", "cancelled"],
+  queued: ["analysing", "starting", "running", "cancelling", "cancelled", "failed"],
+  analysing: ["routing", "queued", "cancelling", "cancelled", "failed"],
+  routing: ["queued", "starting", "running", "cancelling", "cancelled", "failed"],
+  starting: ["running", "cancelling", "cancelled", "failed", "recovering"],
+  running: [
+    "waiting_for_tool",
+    "waiting_for_user",
+    "completed",
+    "cancelling",
+    "cancelled",
+    "failed",
+    "recovering",
+  ],
+  waiting_for_tool: ["running", "cancelling", "cancelled", "failed", "recovering"],
+  waiting_for_user: ["running", "cancelling", "cancelled", "failed"],
+  cancelling: ["cancelled", "failed", "recovering"],
+  recovering: ["running", "cancelling", "cancelled", "failed"],
   completed: [],
   failed: [],
   cancelled: [],
@@ -15,8 +28,13 @@ export const EXECUTION_TRANSITIONS: Record<ExecutionStatus, readonly ExecutionSt
 
 export const ACTIVE_EXECUTION_STATUSES = [
   "queued",
+  "analysing",
+  "routing",
   "starting",
   "running",
+  "waiting_for_tool",
+  "waiting_for_user",
+  "cancelling",
   "recovering",
 ] as const satisfies readonly ExecutionStatus[];
 
@@ -28,8 +46,13 @@ export const TERMINAL_EXECUTION_STATUSES = [
 
 export const EXECUTION_TRANSITION_AUDIT_ACTIONS: Record<ExecutionStatus, string> = {
   queued: "execution.queued",
+  analysing: "execution.analysing",
+  routing: "execution.routing",
   starting: "execution.starting",
   running: "execution.started",
+  waiting_for_tool: "execution.waiting_for_tool",
+  waiting_for_user: "execution.waiting_for_user",
+  cancelling: "execution.cancelling",
   recovering: "execution.recovering",
   completed: "execution.completed",
   failed: "execution.failed",

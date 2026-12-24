@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { HarnessProviderCredential } from "@kairo/contracts";
 import {
   validateEventEnvelope,
   WORKER_CLOSE_CODES,
@@ -22,11 +23,13 @@ import {
 } from "@kairo/contracts";
 import { Value } from "@sinclair/typebox/value";
 import type { RawData, WebSocket } from "ws";
+import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import type { Database } from "../db/client.ts";
 import { HttpError } from "../errors.ts";
 import { recordExecutionEvent } from "../executions/events.ts";
-import { normalizeHarnessExecution } from "../executions/harness.ts";
+import { applyExecutionPlanToHarnessSpec } from "../executions/harness.ts";
 import { recordAuditEvent } from "../identity/service.ts";
+import { isActiveJobStatus } from "../jobs/lifecycle.ts";
 import {
   claimJob,
   expireJobLeases,
@@ -96,7 +99,7 @@ function serverMessage<T extends WorkerServerMessage["type"]>(
 
 function assignmentPayloadBase(
   assignment: JobAssignment,
-): Omit<WorkerJobAssignment, "execution" | "providerCredential"> {
+): Omit<WorkerJobAssignment, "execution" | "providerCredential" | "providerCredentials"> {
   const job = assignment.job;
   if (!job.leaseId || !job.leaseExpiresAt) {
     throw new Error("Active job assignments require a lease");
@@ -116,6 +119,8 @@ function assignmentPayloadBase(
     requiredCapabilities: job.requiredCapabilities,
     cancellationRequestedAt: job.cancellationRequestedAt?.toISOString() ?? null,
     cancellationReason: job.cancellationReason,
+    generationInterruptRequestedAt: job.generationInterruptRequestedAt?.toISOString() ?? null,
+    generationInterruptReason: job.generationInterruptReason,
   };
 }
 
@@ -195,20 +200,50 @@ export class WorkerConnectionManager {
   }
 
   private async assignmentPayload(assignment: JobAssignment): Promise<WorkerJobAssignment> {
-    const execution = normalizeHarnessExecution(assignment.agentConfiguration);
-    let providerCredential: WorkerJobAssignment["providerCredential"] = null;
+    const plan = assignment.executionPlan;
+    const execution = applyExecutionPlanToHarnessSpec(assignment.harnessSpec, plan);
+    const effectiveConfiguration: AgentConfiguration = {
+      ...assignment.agentConfiguration,
+      ...(plan
+        ? {
+            modelProvider: plan.primary.provider,
+            model: plan.primary.model,
+            providerConnectionId: plan.primary.providerConnectionId ?? undefined,
+            modelSettings: {
+              ...assignment.agentConfiguration.modelSettings,
+              streamResponses:
+                assignment.agentConfiguration.modelSettings?.streamResponses ??
+                execution.model.streamResponses,
+            },
+          }
+        : {}),
+    };
+    const credentialsByConnection = new Map<string, HarnessProviderCredential>();
 
-    if (
-      assignment.credentialInjectionAllowed &&
-      assignment.agentConfiguration.providerConnectionId &&
-      this.providerRuntime
-    ) {
+    const resolveCredential = async (configuration: AgentConfiguration) => {
+      const provider = configuration.modelProvider;
+      const connectionId = configuration.providerConnectionId;
+      if (
+        !assignment.credentialInjectionAllowed ||
+        !provider ||
+        !connectionId ||
+        !this.providerRuntime
+      ) {
+        return undefined;
+      }
+      const existing = credentialsByConnection.get(connectionId);
+      if (existing) {
+        return existing;
+      }
       try {
-        providerCredential =
-          (await resolveExecutionProvider(this.database, this.providerRuntime, {
-            organizationId: assignment.job.organizationId,
-            configuration: assignment.agentConfiguration,
-          })) ?? null;
+        const credential = await resolveExecutionProvider(this.database, this.providerRuntime, {
+          organizationId: assignment.job.organizationId,
+          configuration,
+        });
+        if (credential) {
+          credentialsByConnection.set(connectionId, credential);
+        }
+        return credential;
       } catch (error) {
         this.logger.warn(
           {
@@ -216,16 +251,35 @@ export class WorkerConnectionManager {
             jobId: assignment.job.id,
             executionId: assignment.job.executionId,
             organizationId: assignment.job.organizationId,
+            provider,
+            providerConnectionId: connectionId,
+            model: configuration.model,
           },
           "Provider credential resolution failed for execution assignment",
         );
+        return undefined;
+      }
+    };
+
+    await resolveCredential(effectiveConfiguration);
+    if (plan?.mode === "automatic") {
+      for (const fallback of plan.fallbacks) {
+        await resolveCredential({
+          ...assignment.agentConfiguration,
+          modelProvider: fallback.provider,
+          model: fallback.model,
+          providerConnectionId: fallback.providerConnectionId ?? undefined,
+          modelSettings: assignment.agentConfiguration.modelSettings,
+        });
       }
     }
 
+    const credentials = [...credentialsByConnection.values()].slice(0, 8);
     return {
       ...assignmentPayloadBase(assignment),
       execution,
-      providerCredential,
+      providerCredential: credentials.length === 1 ? credentials[0] : null,
+      ...(credentials.length > 1 ? { providerCredentials: credentials } : {}),
     };
   }
 
@@ -666,6 +720,22 @@ export class WorkerConnectionManager {
         finishedAt: job.finishedAt?.toISOString() ?? null,
         failureCode: job.failureCode,
         cancellationRequestedAt: job.cancellationRequestedAt?.toISOString() ?? null,
+        generationInterruptRequestedAt: job.generationInterruptRequestedAt?.toISOString() ?? null,
+      }),
+    );
+  }
+
+  private sendGenerationInterrupt(connection: ActiveConnection, job: JobSummary): void {
+    if (!isActiveJobStatus(job.status) || !job.generationInterruptRequestedAt || !job.leaseId) {
+      return;
+    }
+    this.send(
+      connection,
+      serverMessage(WORKER_MESSAGE_TYPES.generationInterrupt, {
+        jobId: job.id,
+        leaseId: job.leaseId,
+        reason: job.generationInterruptReason,
+        requestedAt: job.generationInterruptRequestedAt.toISOString(),
       }),
     );
   }
@@ -692,6 +762,7 @@ export class WorkerConnectionManager {
             }),
           );
         }
+        this.sendGenerationInterrupt(connection, assignment.job);
       }
 
       const available = await listAvailableJobsForWorker(this.database, {
@@ -752,6 +823,18 @@ export class WorkerConnectionManager {
         requestedAt: job.cancellationRequestedAt.toISOString(),
       }),
     );
+  }
+
+  async notifyGenerationInterrupt(organizationId: string, executionId: string): Promise<void> {
+    const job = await getJobForExecution(this.database, organizationId, executionId);
+    if (!job?.workerId) {
+      return;
+    }
+    const connection = this.connections.get(job.workerId);
+    if (!connection) {
+      return;
+    }
+    this.sendGenerationInterrupt(connection, job);
   }
 
   private sendError(

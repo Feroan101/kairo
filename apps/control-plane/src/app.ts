@@ -7,6 +7,7 @@ import { loadServerConfig, type ServerConfig } from "./config.ts";
 import { checkDatabaseConnection, type Database } from "./db/client.ts";
 import { registerErrorHandling } from "./errors.ts";
 import { executionRoutes } from "./executions/routes.ts";
+import { routingRoutes } from "./executions/routing-routes.ts";
 import { authRoutes } from "./identity/auth-routes.ts";
 import { createAuthenticationHook } from "./identity/authorization.ts";
 import { organizationRoutes } from "./identity/organization-routes.ts";
@@ -51,6 +52,20 @@ export async function createApp(
 
   registerErrorHandling(app);
   await app.register(websocket, { options: { maxPayload: 64 * 1024 } });
+
+  app.addHook("onRequest", async (request, reply) => {
+    const origin = request.headers.origin;
+    if (origin && origin === serverConfig.webOrigin) {
+      reply.header("access-control-allow-origin", origin);
+      reply.header("vary", "Origin");
+      reply.header("access-control-allow-credentials", "false");
+      reply.header("access-control-allow-headers", "authorization, content-type");
+      reply.header("access-control-allow-methods", "GET,POST,PATCH,DELETE,OPTIONS");
+    }
+    if (request.method === "OPTIONS" && origin && origin === serverConfig.webOrigin) {
+      return reply.code(204).send();
+    }
+  });
 
   const workerManager = new WorkerConnectionManager(database, {
     heartbeatIntervalSeconds: options.workerHeartbeatIntervalSeconds,
@@ -150,6 +165,7 @@ export async function createApp(
   await app.register(organizationRoutes, { database });
   await app.register(agentRoutes, { database });
   await app.register(executionRoutes, { database, manager: workerManager });
+  await app.register(routingRoutes, { database });
   await app.register(providerRoutes, {
     database,
     encryptionKey: serverConfig.providerEncryptionKey,

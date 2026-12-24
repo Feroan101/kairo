@@ -1,4 +1,4 @@
-import type { WorkerCapabilities } from "@kairo/contracts";
+import type { ExecutionPlan, HarnessExecutionSpec, WorkerCapabilities } from "@kairo/contracts";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -26,8 +26,13 @@ export const organizationRole = pgEnum("organization_role", ["owner", "admin", "
 export const agentStatus = pgEnum("agent_status", ["active", "paused", "archived"]);
 export const executionStatus = pgEnum("execution_status", [
   "queued",
+  "analysing",
+  "routing",
   "starting",
   "running",
+  "waiting_for_tool",
+  "waiting_for_user",
+  "cancelling",
   "recovering",
   "completed",
   "failed",
@@ -199,6 +204,8 @@ export const executions = pgTable(
     status: executionStatus("status").notNull().default("queued"),
     task: text("task").notNull(),
     correlationId: uuid("correlation_id"),
+    harnessSpec: jsonb("harness_spec").$type<HarnessExecutionSpec>(),
+    executionPlan: jsonb("execution_plan").$type<ExecutionPlan>(),
     startedAt: timestamp("started_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     cancellationRequestedAt: timestamp("cancellation_requested_at", { withTimezone: true }),
@@ -266,6 +273,10 @@ export const jobs = pgTable(
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     cancellationRequestedAt: timestamp("cancellation_requested_at", { withTimezone: true }),
     cancellationReason: text("cancellation_reason"),
+    generationInterruptRequestedAt: timestamp("generation_interrupt_requested_at", {
+      withTimezone: true,
+    }),
+    generationInterruptReason: text("generation_interrupt_reason"),
     failureCode: text("failure_code"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
@@ -292,6 +303,10 @@ export const jobs = pgTable(
     check(
       "jobs_cancellation_reason_not_empty",
       sql`${table.cancellationReason} is null or length(btrim(${table.cancellationReason})) > 0`,
+    ),
+    check(
+      "jobs_generation_interrupt_reason_not_empty",
+      sql`${table.generationInterruptReason} is null or length(btrim(${table.generationInterruptReason})) > 0`,
     ),
     check(
       "jobs_active_lease_present",

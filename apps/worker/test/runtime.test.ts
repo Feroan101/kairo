@@ -116,6 +116,32 @@ describe("container specification validation", () => {
     ).toThrow(/workspace/);
   });
 
+  it("rejects a control channel inside the workspace", () => {
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          controlChannel: {
+            hostPath: "/tmp/kairo/workspaces/job/.kairo-control",
+            containerPath: "/kairo-control",
+          },
+        }),
+      ),
+    ).toThrow(/outside the execution workspace/);
+  });
+
+  it("rejects an arbitrary control channel destination", () => {
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          controlChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.control",
+            containerPath: "/workspace/.kairo/commands",
+          },
+        }),
+      ),
+    ).toThrow(/control channel container path/);
+  });
+
   it("validates managed container ownership", () => {
     const state = {
       labels: { "kairo.managed": "true", "kairo.jobId": IDS.job },
@@ -182,6 +208,59 @@ describe("DockerRuntime", () => {
     expect(hostConfig.Tmpfs).toEqual({
       "/tmp": "rw,noexec,nosuid,nodev,size=67108864",
     });
+  });
+
+  it("mounts the control channel read-only outside the workspace", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const container = {
+      inspect: async () => inspectInfo(created[0] ?? {}),
+    };
+    const docker = {
+      info: async () => ({
+        ServerVersion: "27.0.0",
+        OSType: "linux",
+        Architecture: "x64",
+        NCPU: 4,
+        MemTotal: 8_589_934_592,
+      }),
+      createContainer: async (options: Record<string, unknown>) => {
+        created.push(options);
+        return container;
+      },
+      getContainer: () => container,
+      listContainers: async () => [],
+    } as unknown as Dockerode;
+
+    const runtime = new DockerRuntime({
+      connection: { socketPath: "/tmp/docker.sock" },
+      docker,
+    });
+
+    await runtime.create(
+      spec({
+        controlChannel: {
+          hostPath: "/tmp/kairo/workspaces/job.control",
+          containerPath: "/kairo-control",
+        },
+      }),
+    );
+    const hostConfig = created[0]?.HostConfig as Record<string, unknown>;
+    expect(hostConfig.Mounts).toEqual([
+      {
+        Type: "bind",
+        Source: "/tmp/kairo/workspaces/job",
+        Target: "/workspace",
+        ReadOnly: false,
+        BindOptions: { Propagation: "rprivate" },
+      },
+      {
+        Type: "bind",
+        Source: "/tmp/kairo/workspaces/job.control",
+        Target: "/kairo-control",
+        ReadOnly: true,
+        BindOptions: { Propagation: "rprivate" },
+      },
+    ]);
   });
 
   it("reads runtime information", async () => {

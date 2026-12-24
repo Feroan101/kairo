@@ -43,7 +43,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mock-response", default="Kairo harness is ready.")
     parser.add_argument("--input", help="Versioned execution input file")
     parser.add_argument("--events-file", help="Append execution events to this JSON lines file")
+    parser.add_argument(
+        "--commands-file", help="Read durable execution commands from this JSON lines file"
+    )
     parser.add_argument("--result-file", help="Write the terminal execution result here")
+    parser.add_argument("--interrupt-grace-seconds", type=float, default=2.0)
     return parser
 
 
@@ -68,6 +72,7 @@ def build_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> E
         max_model_requests=args.max_model_requests,
         max_tool_calls=args.max_tool_calls,
         timeout_seconds=args.timeout_seconds,
+        generation_interrupt_grace_seconds=args.interrupt_grace_seconds,
     )
 
 
@@ -84,9 +89,25 @@ def build_config_from_input(path: Path) -> ExecutionConfig:
         raise ValueError("execution input is missing model or policy settings")
 
     correlation_id = raw.get("correlationId")
+    fallback_models = []
+    for item in spec.get("fallbackModels") or []:
+        if not isinstance(item, dict):
+            continue
+        fallback_models.append(
+            ModelConfig(
+                provider=str(item["provider"]),
+                model=str(item["model"]),
+                temperature=item.get("temperature"),
+                max_tokens=item.get("maxTokens"),
+                timeout_seconds=float(item.get("timeoutSeconds", model["timeoutSeconds"])),
+                stream_responses=bool(item.get("streamResponses", model["streamResponses"])),
+            )
+        )
+    raw_job_id = raw.get("jobId")
     config = ExecutionConfig(
         agent_id=str(raw["agentId"]),
         execution_id=uuid.UUID(str(raw["executionId"])),
+        job_id=uuid.UUID(str(raw_job_id)) if raw_job_id is not None else None,
         task=str(raw["task"]),
         system_instructions=spec.get("systemInstructions"),
         model=ModelConfig(
@@ -97,11 +118,15 @@ def build_config_from_input(path: Path) -> ExecutionConfig:
             timeout_seconds=float(model["timeoutSeconds"]),
             stream_responses=bool(model["streamResponses"]),
         ),
+        fallback_models=fallback_models,
         granted_permissions=frozenset(spec.get("grantedPermissions") or []),
         max_iterations=int(policy["maxIterations"]),
         max_model_requests=int(policy["maxModelRequests"]),
         max_tool_calls=int(policy["maxToolCalls"]),
         timeout_seconds=float(policy["timeoutSeconds"]),
+        generation_interrupt_grace_seconds=float(
+            policy.get("generationInterruptGraceSeconds", 2.0)
+        ),
         correlation_id=uuid.UUID(str(correlation_id)) if correlation_id else None,
     )
     return config
@@ -223,9 +248,10 @@ async def execute(
     print_events: bool,
     sink: JsonLinesEventSink | None,
     result_file: Path | None,
+    commands_file: Path | None,
 ) -> int:
     try:
-        run = await harness.run(config)
+        run = await harness.run(config, commands_file=str(commands_file) if commands_file else None)
     finally:
         await harness.aclose()
         if sink is not None:
@@ -244,6 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     input_path = Path(args.input) if args.input else None
     events_file = Path(args.events_file) if args.events_file else None
     result_file = Path(args.result_file) if args.result_file else None
+    commands_file = Path(args.commands_file) if args.commands_file else None
 
     if input_path is not None:
         config = build_config_from_input(input_path)
@@ -257,6 +284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print_events=args.events,
                     sink=sink,
                     result_file=result_file,
+                    commands_file=commands_file,
                 )
             )
         except HarnessError as error:
@@ -280,6 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print_events=args.events,
                 sink=sink,
                 result_file=result_file,
+                commands_file=commands_file,
             )
         )
     except HarnessError as error:

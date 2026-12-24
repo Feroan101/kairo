@@ -246,13 +246,15 @@ Harness process launch and event forwarding inside the execution container are d
 
 Execution event delivery is acknowledged by the control plane and retried across worker reconnects. Execution containers remain restricted to `NetworkMode: none`; external model provider reachability is a remaining limitation until network policy is delivered.
 
-#### 6.5 Execution environments
+#### 6.5 Execution environments (complete)
 
 - Build the lightweight base harness image.
 - Add initial coding workload environments.
 - Support configurable environment variables.
 - Support workspace mounts.
 - Support custom compatible images with appropriate restrictions.
+
+The base harness image remains the default. A coding workload image is available under `runtime/environments/coding/`. Workers can inject non-secret container environment variables via config and restrict runnable images with an allowlist. Workspace mounts remain per-job and scoped to `/workspace`. Execution containers still use `NetworkMode: none`; external provider network policy remains a later security-gated capability.
 
 ### Exit criteria
 
@@ -264,7 +266,7 @@ Execution event delivery is acknowledged by the control plane and retried across
 - Worker disconnection does not silently lose durable job state.
 - Resource limits and container security controls are enforced.
 
-## 7. Phase 4: Frontend and Core User Experience
+## 7. Phase 4: Frontend and Core User Experience (in progress)
 
 **Objective:** Deliver a complete interface for managing and running agents.
 
@@ -272,7 +274,7 @@ The frontend can be developed alongside earlier phases, but its end-to-end integ
 
 ### Deliverables
 
-#### 7.1 Application foundation
+#### 7.1 Application foundation (complete)
 
 - Authentication screens.
 - Application layout and navigation.
@@ -280,8 +282,11 @@ The frontend can be developed alongside earlier phases, but its end-to-end integ
 - API client and query management.
 - Global error handling.
 - Responsive layouts.
+- Local demo mode for frontend development without a running control plane.
 
-#### 7.2 Agent management
+Implemented in `apps/web` (React + Vite + TypeScript + Tailwind + TanStack Query + Zustand + React Router). Control plane now allows CORS for the configured web origin (`WEB_ORIGIN`). Demo mode is enabled unless `VITE_DEMO_MODE=false`; it persists local demo state in the browser and uses explicit demo identity and activity labels.
+
+#### 7.2 Agent management (complete)
 
 - Agent listing.
 - Agent creation and configuration.
@@ -290,7 +295,9 @@ The frontend can be developed alongside earlier phases, but its end-to-end integ
 - Tool permissions.
 - Agent details and status.
 
-#### 7.3 Execution interface
+Implemented: list/create/detail/status pages, model/provider selection, and provider-connection linking. Tool-permission editing UI is still minimal (configuration is visible; advanced editor pending).
+
+#### 7.3 Execution interface (complete, polling)
 
 - Start an execution.
 - View execution status.
@@ -299,14 +306,21 @@ The frontend can be developed alongside earlier phases, but its end-to-end integ
 - Display final output.
 - Cancel active executions.
 - Browse execution history.
+- Choose an agent, provider, and model automatically or override them before starting.
 
-#### 7.4 Worker management
+Implemented via REST polling for execution status/events. The workspace shows a structured activity timeline, tool calls and results, generated files, final output, and token usage; history includes search, filters, and status summaries. Live WebSocket/SSE push updates are still pending; real API manual selection currently updates the selected agent configuration. Demo mode advances local executions through the same interface.
+
+Backend orchestration foundation is in place: execution creation accepts a task without `agentId`, resolves an agent/model route on the control plane, persists the routing decision on the execution, and applies per-execution model/provider overrides when dispatching credentials. Execution state now distinguishes analysing, routing, waiting-for-tool, waiting-for-user, cancelling, and terminal outcomes. First `Esc` now requests generation interrupt (control-plane API/message, worker durable command file, harness interrupt/resume events with partial-content preservation); second `Esc` cancels the full task. Automatic fallback model switching is wired in the harness for fallback-eligible provider failures with attempted-model tracking; end-to-end validation remains limited by missing local DB/runtime fixtures.
+
+#### 7.4 Worker management (complete)
 
 - Worker status.
 - Worker availability.
 - Active execution assignments.
 - Basic resource information.
 - Worker connection health.
+
+Implemented: list/register/enable-disable workers, token-once display, status/health/active-execution/heartbeat visibility.
 
 ### Exit criteria
 
@@ -321,7 +335,7 @@ A user can:
 7. Inspect tool calls and results.
 8. Retrieve the completed execution.
 
-The core user journey must work through the interface without requiring manual database operations or direct API calls.
+The core user journey must work through the interface without requiring manual database operations or direct API calls. In demo mode, this journey is fully navigable locally; real execution still requires a configured control plane, provider, and worker.
 
 ## 8. Phase 5: Workspaces and GitHub Integration
 

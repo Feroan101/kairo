@@ -19,7 +19,9 @@ export interface WorkerConfig {
   runtime: DockerConnection;
   runtimeName: string;
   runtimeImage: string;
+  allowedRuntimeImages: readonly string[];
   containerCommand: readonly string[];
+  containerEnvironment: Readonly<Record<string, string>>;
   containerUser: ContainerUser;
   workspaceRoot: string;
   cpuCores: number;
@@ -160,6 +162,56 @@ function parseLabels(env: NodeJS.ProcessEnv, variable: string): Record<string, s
   return labels;
 }
 
+function parseEnvironment(env: NodeJS.ProcessEnv, variable: string): Record<string, string> {
+  const raw = env[variable]?.trim();
+  if (!raw) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return fail(variable, "must be valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    fail(variable, "must be a JSON object");
+  }
+  const values: Record<string, string> = {};
+  let totalBytes = 0;
+  for (const [key, value] of Object.entries(parsed)) {
+    if (
+      !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key) ||
+      typeof value !== "string" ||
+      value.includes("\0")
+    ) {
+      fail(variable, `invalid environment entry ${key}`);
+    }
+    totalBytes += Buffer.byteLength(key, "utf8") + Buffer.byteLength(value, "utf8");
+    if (totalBytes > 1_048_576) {
+      fail(variable, "environment exceeds the maximum size");
+    }
+    values[key] = value;
+  }
+  return values;
+}
+
+function parseAllowedImages(env: NodeJS.ProcessEnv, variable: string, fallback: string): string[] {
+  const raw = env[variable]?.trim();
+  const values = raw
+    ? raw
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean)
+    : [fallback, "kairo-harness-coding:local"];
+  const unique = [...new Set(values)];
+  for (const image of unique) {
+    if (image.includes("\0") || image.includes("\n") || image.length > 512) {
+      fail(variable, "contains an invalid image reference");
+    }
+  }
+  return unique;
+}
+
 function parseContainerUser(value: string): ContainerUser {
   const match = /^(0|[1-9]\d{0,9})(?::(0|[1-9]\d{0,9}))?$/.exec(value);
   if (!match) {
@@ -261,6 +313,15 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
   if (runtimeImage.includes("\0") || runtimeImage.includes("\n")) {
     throw new Error("Invalid KAIRO_RUNTIME_IMAGE: image reference contains invalid characters");
   }
+  const allowedRuntimeImages = parseAllowedImages(
+    env,
+    "KAIRO_ALLOWED_RUNTIME_IMAGES",
+    runtimeImage,
+  );
+  if (!allowedRuntimeImages.includes(runtimeImage)) {
+    throw new Error("Invalid KAIRO_RUNTIME_IMAGE: image is not in KAIRO_ALLOWED_RUNTIME_IMAGES");
+  }
+  const containerEnvironment = parseEnvironment(env, "KAIRO_CONTAINER_ENV");
 
   const logLevel = readString(env, "KAIRO_LOG_LEVEL", "info");
   if (!LOG_LEVELS.has(logLevel)) {
@@ -282,11 +343,13 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     runtime: runtimeConnection(env),
     runtimeName: readString(env, "KAIRO_WORKER_RUNTIME_NAME", "docker"),
     runtimeImage,
+    allowedRuntimeImages,
     containerCommand: parseJsonArray(env, "KAIRO_CONTAINER_COMMAND") ?? [
       "python",
       "-m",
       "kairo_harness",
     ],
+    containerEnvironment,
     containerUser: defaultContainerUser(env),
     workspaceRoot,
     cpuCores: readNumber(env, "KAIRO_CONTAINER_CPU_CORES", 1, 0.1, 64),

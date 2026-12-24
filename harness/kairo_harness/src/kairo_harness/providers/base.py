@@ -236,3 +236,6 @@ class ModelProvider(ABC):
 
     @abstractmethod
     def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamChunk]: ...
+
+    async def cancel(self, request: ModelRequest) -> bool:
+        return False

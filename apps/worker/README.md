@@ -31,8 +31,10 @@ Docker Engine uses `/var/run/docker.sock` by default. Remote Docker API connecti
 | `KAIRO_CONTROL_PLANE_URL` | `ws://127.0.0.1:3000/v1/workers/connect` | Control-plane WebSocket URL. |
 | `KAIRO_RUNTIME_SOCKET` | unset | Absolute Docker-compatible Unix socket path. Takes precedence over `DOCKER_HOST`. |
 | `DOCKER_HOST` | `/var/run/docker.sock` | Docker-compatible API endpoint. |
-| `KAIRO_RUNTIME_IMAGE` | `kairo-harness:local` | Execution image. |
+| `KAIRO_RUNTIME_IMAGE` | `kairo-harness:local` | Execution image. Must be allowed by `KAIRO_ALLOWED_RUNTIME_IMAGES`. |
+| `KAIRO_ALLOWED_RUNTIME_IMAGES` | configured image plus `kairo-harness-coding:local` | Comma-separated allowlist for compatible execution images. |
 | `KAIRO_CONTAINER_COMMAND` | `["python","-m","kairo_harness"]` | JSON array command. The worker appends `--input`, `--events-file`, `--result-file`, and `--stream` flags. |
+| `KAIRO_CONTAINER_ENV` | `{}` | JSON object of extra non-secret environment variables injected into execution containers. Provider credentials (when enabled) override conflicting keys. |
 | `KAIRO_ALLOW_CONTAINER_CREDENTIALS` | `false` | Opts the worker into receiving provider credentials over its authenticated control-plane connection. Credentials are injected as environment variables and never logged. |
 | `KAIRO_CONTAINER_USER` | current non-root uid:gid, or `10001:10001` when root | Numeric non-root `uid:gid`; root is rejected. |
 | `KAIRO_WORKSPACE_ROOT` | `<tmpdir>/kairo-worker/workspaces` | Absolute managed workspace root. |

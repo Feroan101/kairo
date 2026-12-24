@@ -90,6 +90,24 @@ export function validateContainerSpec(spec: ContainerSpec): void {
     invalid("execution workspaces must be writable");
   }
 
+  if (spec.controlChannel) {
+    const control = spec.controlChannel;
+    if (!isAbsolute(control.hostPath) || control.hostPath.includes("\0")) {
+      invalid("control channel host path is invalid");
+    }
+    if (control.containerPath !== "/kairo-control") {
+      invalid("control channel container path must be /kairo-control");
+    }
+    const workspacePrefix = `${spec.workspace.hostPath}/`;
+    if (
+      control.hostPath === spec.workspace.hostPath ||
+      control.hostPath.startsWith(workspacePrefix) ||
+      spec.workspace.hostPath.startsWith(`${control.hostPath}/`)
+    ) {
+      invalid("control channel must be outside the execution workspace");
+    }
+  }
+
   if (spec.resources.cpuCores < 0.1 || spec.resources.cpuCores > 64) {
     invalid("CPU limit is outside the supported range");
   }

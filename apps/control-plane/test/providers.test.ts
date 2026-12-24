@@ -75,6 +75,7 @@ beforeAll(async () => {
         "http://127.0.0.1:11435",
       ],
       logLevel: "silent",
+      webOrigin: "http://127.0.0.1:5173",
     },
   });
   await app.ready();
@@ -464,6 +465,7 @@ describe("provider management", () => {
         sessionTtlSeconds: 3600,
         providerEncryptionKey: encryptionKey,
         providerBaseUrlAllowlist: [],
+        webOrigin: "http://127.0.0.1:5173",
         logLevel: "silent",
       },
     });
@@ -479,6 +481,20 @@ describe("provider management", () => {
     } finally {
       await tightenedApp.close();
     }
+  });
+
+  it("rejects malformed provider ids", async () => {
+    const owner = await setupUser("provider-bad-id-owner@example.com");
+    const organization = await createOrganization(owner.token, "Bad Provider Id Org");
+
+    const response = await server().inject({
+      method: "GET",
+      url: `/v1/organizations/${organization.id}/providers/not-a-uuid`,
+      headers: auth(owner.token),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
   });
 
   it("isolates provider connections by organization", async () => {

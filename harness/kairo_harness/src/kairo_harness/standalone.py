@@ -123,7 +123,9 @@ class StandaloneHarness:
             return self._registry.names
         return ()
 
-    async def run(self, config: ExecutionConfig) -> StandaloneRunResult:
+    async def run(
+        self, config: ExecutionConfig, *, commands_file: str | None = None
+    ) -> StandaloneRunResult:
         sink = _CollectingEventSink(self._event_sink)
         tool_registry = ToolRegistry(self._tools)
         snapshot = tool_registry.snapshot()
@@ -136,6 +138,8 @@ class StandaloneHarness:
             sink,
             tool_registry=snapshot,
             context_builder=self._context_builder,
+            commands_file=commands_file,
+            provider_resolver=self._resolve_provider,
         )
         self._runner = runner
 
@@ -179,3 +183,10 @@ class StandaloneHarness:
         if self._registry is None:
             raise ConfigError("No provider registry is configured")
         return self._registry.select(config.model, tools=tool_registry.specs())
+
+    def _resolve_provider(self, provider_name: str) -> ModelProvider:
+        if self._provider is not None and self._provider.name == provider_name:
+            return self._provider
+        if self._registry is None:
+            raise ConfigError("No provider registry is configured")
+        return self._registry.get(provider_name)

@@ -197,8 +197,16 @@ export const WorkerJobAssignmentSchema = Type.Object(
     requiredCapabilities: JobRequirementsSchema,
     cancellationRequestedAt: Type.Union([Type.String({ pattern: TIMESTAMP_PATTERN }), Type.Null()]),
     cancellationReason: NullableStringSchema,
+    generationInterruptRequestedAt: Type.Union([
+      Type.String({ pattern: TIMESTAMP_PATTERN }),
+      Type.Null(),
+    ]),
+    generationInterruptReason: NullableStringSchema,
     execution: Type.Optional(HarnessExecutionSpecSchema),
     providerCredential: Type.Optional(Type.Union([HarnessProviderCredentialSchema, Type.Null()])),
+    providerCredentials: Type.Optional(
+      Type.Array(HarnessProviderCredentialSchema, { maxItems: 8 }),
+    ),
   },
   { additionalProperties: false, description: "Active job assignment delivered to a worker." },
 );
@@ -274,6 +282,10 @@ export const WorkerJobUpdatedMessageSchema = serverMessageSchema(
         Type.String({ pattern: TIMESTAMP_PATTERN }),
         Type.Null(),
       ]),
+      generationInterruptRequestedAt: Type.Union([
+        Type.String({ pattern: TIMESTAMP_PATTERN }),
+        Type.Null(),
+      ]),
     },
     { additionalProperties: false },
   ),
@@ -281,6 +293,19 @@ export const WorkerJobUpdatedMessageSchema = serverMessageSchema(
 
 export const WorkerJobCancelMessageSchema = serverMessageSchema(
   "worker.job.cancel",
+  Type.Object(
+    {
+      jobId: Type.String({ pattern: UUID_PATTERN }),
+      leaseId: Type.String({ pattern: UUID_PATTERN }),
+      reason: NullableStringSchema,
+      requestedAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+    },
+    { additionalProperties: false },
+  ),
+);
+
+export const WorkerGenerationInterruptMessageSchema = serverMessageSchema(
+  "worker.execution.generation_interrupt",
   Type.Object(
     {
       jobId: Type.String({ pattern: UUID_PATTERN }),
@@ -354,6 +379,7 @@ export const WorkerServerMessageSchema = Type.Union([
   WorkerJobRenewedMessageSchema,
   WorkerJobUpdatedMessageSchema,
   WorkerJobCancelMessageSchema,
+  WorkerGenerationInterruptMessageSchema,
   WorkerExecutionEventAckMessageSchema,
 ]);
 
@@ -363,6 +389,9 @@ export type WorkerJobClaimedMessage = Static<typeof WorkerJobClaimedMessageSchem
 export type WorkerJobRenewedMessage = Static<typeof WorkerJobRenewedMessageSchema>;
 export type WorkerJobUpdatedMessage = Static<typeof WorkerJobUpdatedMessageSchema>;
 export type WorkerJobCancelMessage = Static<typeof WorkerJobCancelMessageSchema>;
+export type WorkerGenerationInterruptMessage = Static<
+  typeof WorkerGenerationInterruptMessageSchema
+>;
 export type WorkerExecutionEventAckMessage = Static<typeof WorkerExecutionEventAckMessageSchema>;
 export type WorkerRegisteredMessage = Static<typeof WorkerRegisteredMessageSchema>;
 export type WorkerHeartbeatAckMessage = Static<typeof WorkerHeartbeatAckMessageSchema>;
@@ -400,4 +429,5 @@ export const WORKER_MESSAGE_TYPES = {
   jobRenewed: "worker.job.renewed",
   jobUpdated: "worker.job.updated",
   jobCancel: "worker.job.cancel",
+  generationInterrupt: "worker.execution.generation_interrupt",
 } as const;

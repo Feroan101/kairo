@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -53,6 +54,10 @@ from kairo_harness.tools import (
 )
 
 
+class GenerationInterruptedException(Exception):
+    pass
+
+
 class ExecutionRunner:
     def __init__(
         self,
@@ -63,6 +68,8 @@ class ExecutionRunner:
         *,
         tool_registry: ToolRegistrySnapshot | None = None,
         context_builder: ContextBuilder | None = None,
+        commands_file: str | None = None,
+        provider_resolver: Callable[[str], ModelProvider] | None = None,
     ) -> None:
         if provider.name != config.model.provider:
             raise ConfigError(
@@ -102,6 +109,11 @@ class ExecutionRunner:
         self._active_tool_tasks: dict[str, tuple[ToolCallRequest, asyncio.Task[ToolResult]]] = {}
         self._model_request_in_flight = False
         self._interrupted_operation: str | None = None
+        self._generation_interrupt: dict[str, object] | None = None
+        self._commands_file = commands_file
+        self._seen_command_ids: set[str] = set()
+        self._provider_resolver = provider_resolver
+        self._attempted_models: list[dict[str, str]] = []
 
     async def run(self) -> ExecutionResult:
         if self.state.status != ExecutionStatus.QUEUED:
@@ -252,138 +264,209 @@ class ExecutionRunner:
                 )
 
     async def _reason(self) -> FinalDecision | ToolCallDecision:
-        request_id = str(uuid.uuid4())
-        await self.checkpoints.record(
-            CheckpointBoundary.BEFORE_MODEL_REQUEST,
-            pending_operations=[pending_model_operation(request_id)],
-            causation_id=(
-                self.checkpoints.latest.metadata.event_id if self.checkpoints.latest else None
-            ),
-        )
-        self._ensure_running()
+        while True:
+            request_id = str(uuid.uuid4())
+            await self.checkpoints.record(
+                CheckpointBoundary.BEFORE_MODEL_REQUEST,
+                pending_operations=[pending_model_operation(request_id)],
+                causation_id=(
+                    self.checkpoints.latest.metadata.event_id if self.checkpoints.latest else None
+                ),
+            )
+            self._ensure_running()
+            if await self._check_generation_interrupt(request_id):
+                continue
 
-        model_context = self.context_builder.build(
-            config=self.config,
-            state=self.state,
-            history=self.context.snapshot(),
-            tools=self.validator.authorized_specs(),
-        )
-        allowed_tools = list(model_context.tool_definitions)
-        request = ModelRequest(
-            request_id=request_id,
-            model=self.config.model.model,
-            messages=model_context.as_messages(),
-            tools=[spec.model_copy(deep=True) for spec in allowed_tools],
-            options=dict(self.config.model.options),
-            temperature=self.config.model.temperature,
-            max_tokens=self.config.model.max_tokens,
-        )
-        self.provider.require_capabilities(
-            request.model,
-            streaming=self.config.model.stream_responses,
-            tool_calls=bool(request.tools),
-        )
-        request_event_id = await self.emitter.emit(
-            EventType.MODEL_REQUESTED,
-            {
-                "requestId": request_id,
-                "executionId": str(self.config.execution_id),
-                "agentId": self.config.agent_id,
-                "provider": self.config.model.provider,
-                "model": self.config.model.model,
-                "iteration": self.state.iteration,
-                "toolNames": [spec.name for spec in allowed_tools],
-                "messageCount": len(request.messages),
-            },
-        )
+            model_context = self.context_builder.build(
+                config=self.config,
+                state=self.state,
+                history=self.context.snapshot(),
+                tools=self.validator.authorized_specs(),
+            )
+            allowed_tools = list(model_context.tool_definitions)
+            request = ModelRequest(
+                request_id=request_id,
+                model=self.config.model.model,
+                messages=model_context.as_messages(),
+                tools=[spec.model_copy(deep=True) for spec in allowed_tools],
+                options=dict(self.config.model.options),
+                temperature=self.config.model.temperature,
+                max_tokens=self.config.model.max_tokens,
+            )
+            self.provider.require_capabilities(
+                request.model,
+                streaming=self.config.model.stream_responses,
+                tool_calls=bool(request.tools),
+            )
+            request_event_id = await self.emitter.emit(
+                EventType.MODEL_REQUESTED,
+                {
+                    "requestId": request_id,
+                    "executionId": str(self.config.execution_id),
+                    "agentId": self.config.agent_id,
+                    "provider": self.config.model.provider,
+                    "model": self.config.model.model,
+                    "iteration": self.state.iteration,
+                    "toolNames": [spec.name for spec in allowed_tools],
+                    "messageCount": len(request.messages),
+                },
+            )
 
-        stream_metadata: dict[str, Any] = {}
-        self._model_request_in_flight = True
-        try:
-            if self.config.model.stream_responses:
-                chunks, stream_metadata = await self._stream_chunks(request, request_event_id)
-                try:
-                    response = aggregate_stream_chunks(chunks)
-                except InvalidModelResponseError as error:
-                    self.state.model_requests += 1
+            stream_metadata: dict[str, Any] = {}
+            self._model_request_in_flight = True
+            self._generation_interrupt = None
+            try:
+                if self.config.model.stream_responses:
+                    chunks, stream_metadata = await self._stream_chunks(request, request_event_id)
+                    if self._generation_interrupt is not None:
+                        await self._handle_generation_interrupt(
+                            request_id=request_id,
+                            chunks=chunks,
+                            request_event_id=request_event_id,
+                            stream_metadata=stream_metadata,
+                        )
+                        continue
+                    try:
+                        response = aggregate_stream_chunks(chunks)
+                    except InvalidModelResponseError as error:
+                        self.state.model_requests += 1
+                        await self._emit_invalid_response(
+                            request_id,
+                            FinishReason.INCOMPLETE,
+                            error,
+                            request_event_id,
+                            stream_metadata,
+                        )
+                        raise
+                else:
+                    response = await self._complete_response(request)
+                    if self._generation_interrupt is not None:
+                        await self._handle_generation_interrupt(
+                            request_id=request_id,
+                            chunks=[],
+                            request_event_id=request_event_id,
+                            stream_metadata=stream_metadata,
+                        )
+                        continue
+
+                self.state.model_requests += 1
+                self._add_usage(response.usage)
+
+                if response.finish_reason == FinishReason.INCOMPLETE:
+                    error = InvalidModelResponseError(
+                        "Model stream ended before completion",
+                        code="model.incomplete_stream",
+                        details={
+                            "requestId": request_id,
+                            "chunkCount": stream_metadata.get("chunkCount", 0),
+                        },
+                    )
                     await self._emit_invalid_response(
                         request_id,
-                        FinishReason.INCOMPLETE,
+                        response.finish_reason,
+                        error,
+                        request_event_id,
+                        stream_metadata,
+                    )
+                    raise error
+
+                try:
+                    decision = parse_model_decision(response)
+                except InvalidModelResponseError as error:
+                    await self._emit_invalid_response(
+                        request_id,
+                        response.finish_reason,
                         error,
                         request_event_id,
                         stream_metadata,
                     )
                     raise
-            else:
-                response = await self._complete_response(request)
 
-            self.state.model_requests += 1
-            self._add_usage(response.usage)
-
-            if response.finish_reason == FinishReason.INCOMPLETE:
-                error = InvalidModelResponseError(
-                    "Model stream ended before completion",
-                    code="model.incomplete_stream",
-                    details={
+                self.context.add(
+                    ModelMessage(
+                        role=ModelRole.ASSISTANT,
+                        content=response.content,
+                        tool_calls=[call.model_copy(deep=True) for call in response.tool_calls],
+                    )
+                )
+                self._last_model_response_event_id = await self.emitter.emit(
+                    EventType.MODEL_RESPONDED,
+                    {
                         "requestId": request_id,
-                        "chunkCount": stream_metadata.get("chunkCount", 0),
+                        "executionId": str(self.config.execution_id),
+                        "decisionType": decision.type,
+                        "finishReason": response.finish_reason.value,
+                        "toolNames": [call.name for call in response.tool_calls],
+                        "usage": response.usage.model_dump(mode="json", exclude_none=True),
+                        **stream_metadata,
+                    },
+                    causation_id=request_event_id,
+                )
+                return decision
+            except GenerationInterruptedException:
+                await self._handle_generation_interrupt(
+                    request_id=request_id,
+                    chunks=[],
+                    request_event_id=request_event_id,
+                    stream_metadata={
+                        "streamed": bool(stream_metadata.get("streamed")),
+                        "chunkCount": int(stream_metadata.get("chunkCount", 0)),
+                        "interrupted": True,
                     },
                 )
-                await self._emit_invalid_response(
-                    request_id,
-                    response.finish_reason,
-                    error,
-                    request_event_id,
-                    stream_metadata,
-                )
-                raise error
-
-            try:
-                decision = parse_model_decision(response)
-            except InvalidModelResponseError as error:
-                await self._emit_invalid_response(
-                    request_id,
-                    response.finish_reason,
-                    error,
-                    request_event_id,
-                    stream_metadata,
-                )
+                continue
+            except asyncio.CancelledError:
+                if self._generation_interrupt is not None:
+                    await self._handle_generation_interrupt(
+                        request_id=request_id,
+                        chunks=[],
+                        request_event_id=request_event_id,
+                        stream_metadata={
+                            "streamed": bool(stream_metadata.get("streamed")),
+                            "chunkCount": int(stream_metadata.get("chunkCount", 0)),
+                            "interrupted": True,
+                        },
+                    )
+                    continue
+                self._interrupted_operation = f"model:{request_id}"
                 raise
-
-            self.context.add(
-                ModelMessage(
-                    role=ModelRole.ASSISTANT,
-                    content=response.content,
-                    tool_calls=[call.model_copy(deep=True) for call in response.tool_calls],
+            except ProviderError as error:
+                switched = await self._maybe_switch_fallback_model(
+                    error, request_id, request_event_id
                 )
-            )
-            self._last_model_response_event_id = await self.emitter.emit(
-                EventType.MODEL_RESPONDED,
-                {
-                    "requestId": request_id,
-                    "executionId": str(self.config.execution_id),
-                    "decisionType": decision.type,
-                    "finishReason": response.finish_reason.value,
-                    "toolNames": [call.name for call in response.tool_calls],
-                    "usage": response.usage.model_dump(mode="json", exclude_none=True),
-                    **stream_metadata,
-                },
-                causation_id=request_event_id,
-            )
-            return decision
-        except asyncio.CancelledError:
-            self._interrupted_operation = f"model:{request_id}"
-            raise
-        finally:
-            self._model_request_in_flight = False
+                if switched:
+                    continue
+                raise
+            finally:
+                self._model_request_in_flight = False
 
     async def _complete_response(self, request: ModelRequest) -> ModelResponse:
+        task = asyncio.create_task(self.provider.complete(request))
         try:
-            return await asyncio.wait_for(
-                self.provider.complete(request), timeout=self.config.model.timeout_seconds
-            )
+            deadline = perf_counter() + self.config.model.timeout_seconds
+            while True:
+                if task.done():
+                    return await task
+                interrupt = self._read_generation_interrupt()
+                if interrupt is not None:
+                    self._generation_interrupt = interrupt
+                    with suppress(Exception):
+                        await self.provider.cancel(request)
+                    task.cancel()
+                    with suppress(Exception, asyncio.CancelledError):
+                        await task
+                    raise GenerationInterruptedException()
+                remaining = deadline - perf_counter()
+                if remaining <= 0:
+                    raise TimeoutError()
+                done, _ = await asyncio.wait({task}, timeout=min(0.05, remaining))
+                if done:
+                    return await task
         except TimeoutError as error:
             self._interrupted_operation = f"model:{request.request_id}"
+            task.cancel()
+            with suppress(Exception, asyncio.CancelledError):
+                await task
             raise ExecutionTimeoutError(
                 "Model request timed out",
                 code="model.timeout",
@@ -393,6 +476,17 @@ class ExecutionRunner:
                 },
             ) from error
         except ProviderError:
+            if not task.done():
+                task.cancel()
+                with suppress(Exception, asyncio.CancelledError):
+                    await task
+            raise
+        except GenerationInterruptedException:
+            raise
+        except asyncio.CancelledError:
+            if self._generation_interrupt is not None:
+                raise GenerationInterruptedException()
+            self._interrupted_operation = f"model:{request.request_id}"
             raise
         except Exception as error:
             raise ProviderError(
@@ -414,7 +508,31 @@ class ExecutionRunner:
             stream = self.provider.stream(request)
             try:
                 async with asyncio.timeout(self.config.model.timeout_seconds):
-                    async for chunk in stream:
+                    while True:
+                        interrupt = self._read_generation_interrupt()
+                        if interrupt is not None:
+                            self._generation_interrupt = interrupt
+                            with suppress(Exception):
+                                await self.provider.cancel(request)
+                            break
+                        next_chunk = asyncio.create_task(stream.__anext__())
+                        try:
+                            while not next_chunk.done():
+                                interrupt = self._read_generation_interrupt()
+                                if interrupt is not None:
+                                    self._generation_interrupt = interrupt
+                                    with suppress(Exception):
+                                        await self.provider.cancel(request)
+                                    next_chunk.cancel()
+                                    with suppress(Exception, asyncio.CancelledError):
+                                        await next_chunk
+                                    raise GenerationInterruptedException()
+                                done, _ = await asyncio.wait({next_chunk}, timeout=0.05)
+                                if done:
+                                    break
+                            chunk = await next_chunk
+                        except StopAsyncIteration:
+                            break
                         chunks.append(chunk)
                         try:
                             await self.emitter.emit(
@@ -463,6 +581,8 @@ class ExecutionRunner:
                         "model": self.config.model.model,
                     },
                 ) from error
+            except GenerationInterruptedException:
+                pass
             except ProviderError:
                 raise
             except HarnessError:
@@ -478,6 +598,8 @@ class ExecutionRunner:
                     },
                 ) from error
         except asyncio.CancelledError:
+            if self._generation_interrupt is not None:
+                return chunks, {"streamed": True, "chunkCount": len(chunks), "interrupted": True}
             self._interrupted_operation = f"model:{request.request_id}"
             raise
         finally:
@@ -517,6 +639,115 @@ class ExecutionRunner:
                 "finishReason": finish_reason.value,
                 "errorCode": error.code,
                 **metadata,
+            },
+            causation_id=request_event_id,
+        )
+
+    def _read_command(self) -> dict[str, object] | None:
+        if not self._commands_file:
+            return None
+        path = Path(self._commands_file)
+        if not path.exists():
+            return None
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            return None
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("schemaVersion") != "1.0.0":
+                continue
+            command_id = payload.get("commandId")
+            command_type = payload.get("type")
+            if not isinstance(command_id, str) or not command_id:
+                continue
+            if command_id in self._seen_command_ids:
+                continue
+            if command_type not in {"generation.interrupt", "generation.resume"}:
+                continue
+            if payload.get("executionId") != str(self.config.execution_id):
+                continue
+            job_id = payload.get("jobId")
+            if not isinstance(job_id, str):
+                continue
+            if self.config.job_id is not None and job_id != str(self.config.job_id):
+                continue
+            requested_at = payload.get("requestedAt")
+            if not isinstance(requested_at, str) or not requested_at:
+                continue
+            if command_type == "generation.interrupt":
+                reason = payload.get("reason")
+                if reason is not None and not isinstance(reason, str):
+                    continue
+            self._seen_command_ids.add(command_id)
+            return payload
+        return None
+
+    def _read_generation_interrupt(self) -> dict[str, object] | None:
+        command = self._read_command()
+        if command is None or command.get("type") != "generation.interrupt":
+            return None
+        return command
+
+    async def _check_generation_interrupt(self, request_id: str) -> bool:
+        interrupt = self._read_generation_interrupt()
+        if interrupt is None:
+            return False
+        self._generation_interrupt = interrupt
+        await self._handle_generation_interrupt(
+            request_id=request_id,
+            chunks=[],
+            request_event_id=None,
+            stream_metadata={"streamed": False, "chunkCount": 0, "interrupted": True},
+        )
+        return True
+
+    async def _handle_generation_interrupt(
+        self,
+        *,
+        request_id: str,
+        chunks: list[ModelStreamChunk],
+        request_event_id: str | None,
+        stream_metadata: dict[str, Any],
+    ) -> None:
+        interrupt = self._generation_interrupt or {}
+        partial = ""
+        if chunks:
+            with suppress(Exception):
+                partial = aggregate_stream_chunks(chunks).content
+        if partial:
+            self.context.add(ModelMessage(role=ModelRole.ASSISTANT, content=partial))
+        await self.emitter.emit(
+            EventType.EXECUTION_GENERATION_INTERRUPTED,
+            {
+                "executionId": str(self.config.execution_id),
+                "requestId": request_id,
+                "commandId": interrupt.get("commandId"),
+                "reason": interrupt.get("reason"),
+                "requestedAt": interrupt.get("requestedAt"),
+                "partialContentPreserved": bool(partial),
+                **stream_metadata,
+            },
+            causation_id=request_event_id,
+        )
+        deadline = perf_counter() + self.config.generation_interrupt_grace_seconds
+        while perf_counter() < deadline:
+            self._ensure_running()
+            await asyncio.sleep(0.05)
+        self._generation_interrupt = None
+        await self.emitter.emit(
+            EventType.EXECUTION_GENERATION_RESUMED,
+            {
+                "executionId": str(self.config.execution_id),
+                "requestId": request_id,
             },
             causation_id=request_event_id,
         )
@@ -719,6 +950,77 @@ class ExecutionRunner:
         if error.code == "event.emit_failed":
             return TerminalReason.INTERNAL_ERROR
         return TerminalReason.CONFIGURATION_ERROR
+
+    def _is_fallback_eligible(self, error: ProviderError) -> bool:
+        code = (error.code or "").lower()
+        message = (error.message or "").lower()
+        if error.code in {
+            "provider.rate_limited",
+            "provider.timeout",
+            "provider.connection",
+            "provider.http_429",
+        }:
+            return True
+        if code.startswith("provider.http_5"):
+            return True
+        if (
+            "context window" in message
+            or "too many tokens" in message
+            or "maximum context" in message
+            or "token limit" in message
+        ):
+            return True
+        return bool(getattr(error, "retryable", False))
+
+    async def _maybe_switch_fallback_model(
+        self,
+        error: ProviderError,
+        request_id: str,
+        request_event_id: str | None,
+    ) -> bool:
+        current = {"provider": self.config.model.provider, "model": self.config.model.model}
+        if not self._attempted_models:
+            self._attempted_models.append(current)
+        elif self._attempted_models[-1] != current:
+            self._attempted_models.append(current)
+        if not self.config.fallback_models or self._provider_resolver is None:
+            return False
+        if not self._is_fallback_eligible(error):
+            return False
+        for candidate in self.config.fallback_models:
+            key = {"provider": candidate.provider, "model": candidate.model}
+            if key in self._attempted_models:
+                continue
+            try:
+                provider = self._provider_resolver(candidate.provider)
+                provider.require_capabilities(
+                    candidate.model,
+                    streaming=candidate.stream_responses,
+                    tool_calls=bool(self.validator.authorized_specs()),
+                )
+            except Exception:
+                self._attempted_models.append(key)
+                continue
+            previous = dict(current)
+            self.config.model = candidate.model_copy(deep=True)
+            self.provider = provider
+            self._attempted_models.append(key)
+            await self.emitter.emit(
+                EventType.MODEL_FALLBACK,
+                {
+                    "executionId": str(self.config.execution_id),
+                    "requestId": request_id,
+                    "fromProvider": previous["provider"],
+                    "fromModel": previous["model"],
+                    "toProvider": candidate.provider,
+                    "toModel": candidate.model,
+                    "reasonCode": error.code,
+                    "attemptedModels": list(self._attempted_models),
+                },
+                causation_id=request_event_id,
+            )
+            return True
+        return False
 
     def _add_usage(self, usage: Usage) -> None:
         for field in ("input_tokens", "output_tokens", "total_tokens"):

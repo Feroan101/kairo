@@ -46,6 +46,7 @@ export class WorkspaceManager {
   async cleanup(path: string): Promise<void> {
     const managed = await this.assertManagedPath(path);
     await rm(managed, { recursive: true, force: true, maxRetries: 2 });
+    await rm(`${managed}.control`, { recursive: true, force: true, maxRetries: 2 });
   }
 
   async cleanupOrphans(activePaths: Iterable<string>): Promise<number> {
@@ -71,6 +72,7 @@ export class WorkspaceManager {
         continue;
       }
       await rm(path, { recursive: true, force: true, maxRetries: 2 });
+      await rm(`${path}.control`, { recursive: true, force: true, maxRetries: 2 });
       removed += 1;
     }
     return removed;

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +25,9 @@ function config(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
     runtime: { socketPath: "/tmp/kairo-test-docker.sock" },
     runtimeName: "docker",
     runtimeImage: "kairo-harness:test",
+    allowedRuntimeImages: ["kairo-harness:test"],
     containerCommand: ["sleep", "60"],
+    containerEnvironment: {},
     containerUser: { uid: 20_001, gid: 20_001 },
     workspaceRoot: "/tmp/kairo-worker-test-workspaces",
     cpuCores: 1,
@@ -249,6 +252,7 @@ describe("WorkerAgent", () => {
         finishedAt: null,
         failureCode: null,
         cancellationRequestedAt: null,
+        generationInterruptRequestedAt: null,
       }),
     );
 
@@ -285,6 +289,127 @@ describe("WorkerAgent", () => {
     expect(runtime.stopCalls).toHaveLength(1);
     expect(runtime.containers.size).toBe(0);
     expect(transport.last("worker.job.failed")).toBeUndefined();
+  });
+
+  it("writes a generation interrupt command for a running job", async () => {
+    const { harnessFiles } = await import("../src/harness.ts");
+    await startAgent();
+    await launchClaimedJob();
+
+    transport.emit(
+      message("worker.execution.generation_interrupt", {
+        jobId: IDS.job,
+        leaseId: IDS.lease,
+        reason: "esc",
+        requestedAt: new Date().toISOString(),
+      }),
+    );
+
+    await waitFor(() => [...runtime.containers.values()][0] !== undefined);
+    const container = [...runtime.containers.values()][0];
+    const workspacePath = container?.mounts[0]?.source ?? "";
+    let commands = "";
+    await waitFor(() => {
+      try {
+        commands = require("node:fs").readFileSync(
+          harnessFiles(workspacePath).hostCommands,
+          "utf8",
+        );
+      } catch {
+        commands = "";
+      }
+      return commands.includes('"type":"generation.interrupt"');
+    });
+    expect(commands).toContain('"reason":"esc"');
+  });
+
+  it("defers generation interrupt until a launching container is ready", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const { harnessFiles } = await import("../src/harness.ts");
+    await startAgent();
+    let releaseStart: (() => void) | undefined;
+    runtime.startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+
+    transport.emit(message("worker.job.claimed", assignment()));
+    await waitFor(() => runtime.startCalls.length === 1);
+    transport.emit(
+      message("worker.execution.generation_interrupt", {
+        jobId: IDS.job,
+        leaseId: IDS.lease,
+        reason: "esc",
+        requestedAt: new Date().toISOString(),
+      }),
+    );
+
+    const container = [...runtime.containers.values()][0];
+    const workspacePath = container?.mounts[0]?.source ?? "";
+    await new Promise((resolve) => setImmediate(resolve));
+    const before = await readFile(harnessFiles(workspacePath).hostCommands, "utf8");
+    expect(before).not.toContain('"type":"generation.interrupt"');
+
+    releaseStart?.();
+    await waitFor(() => transport.last("worker.job.running") !== undefined);
+    await waitFor(() => {
+      try {
+        return require("node:fs")
+          .readFileSync(harnessFiles(workspacePath).hostCommands, "utf8")
+          .includes('"type":"generation.interrupt"');
+      } catch {
+        return false;
+      }
+    });
+  });
+
+  it("delivers generation interrupts across multiple interrupt/resume cycles", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const { harnessFiles } = await import("../src/harness.ts");
+    await startAgent();
+    await launchClaimedJob();
+    const container = [...runtime.containers.values()][0];
+    const workspacePath = container?.mounts[0]?.source ?? "";
+    const files = harnessFiles(workspacePath);
+
+    const emitInterrupt = async (requestedAt: string) => {
+      transport.emit(
+        message("worker.execution.generation_interrupt", {
+          jobId: IDS.job,
+          leaseId: IDS.lease,
+          reason: "esc",
+          requestedAt,
+        }),
+      );
+      await waitFor(() => {
+        try {
+          return readFileSync(files.hostCommands, "utf8").includes(requestedAt);
+        } catch {
+          return false;
+        }
+      });
+    };
+    const emitEvent = (eventId: string, type: string) => {
+      agent.handleExecutionEvent(IDS.job, {
+        eventId,
+        type,
+        schemaVersion: "1.0.0" as const,
+        occurredAt: new Date().toISOString(),
+        correlationId: IDS.execution,
+        source: { component: "kairo-harness", instanceId: IDS.execution },
+        payload: { jobId: IDS.job },
+      });
+    };
+
+    await emitInterrupt("2026-01-02T00:00:01.000Z");
+    emitEvent("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "execution.generation.interrupted");
+    await emitInterrupt("2026-01-02T00:00:02.000Z");
+    emitEvent("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "execution.generation.resumed");
+    await emitInterrupt("2026-01-02T00:00:03.000Z");
+
+    const commands = await readFile(files.hostCommands, "utf8");
+    expect(commands).toContain("2026-01-02T00:00:01.000Z");
+    expect(commands).toContain("2026-01-02T00:00:02.000Z");
+    expect(commands).toContain("2026-01-02T00:00:03.000Z");
   });
 
   it("stops a local container after its lease expires while disconnected", async () => {

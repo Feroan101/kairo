@@ -14,6 +14,11 @@ export interface ContainerResources {
   timeoutMs: number;
 }
 
+export interface ContainerControlChannel {
+  hostPath: string;
+  containerPath: string;
+}
+
 export interface ContainerSpec {
   jobId: string;
   organizationId: string;
@@ -25,6 +30,7 @@ export interface ContainerSpec {
   environment: Readonly<Record<string, string>>;
   user: string;
   workspace: ContainerWorkspace;
+  controlChannel?: ContainerControlChannel;
   resources: ContainerResources;
   network: "none";
   labels: Readonly<Record<string, string>>;
