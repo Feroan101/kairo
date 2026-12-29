@@ -84,7 +84,13 @@ class GeminiConfig(ProviderAdapterConfig):
 
 
 class GeminiProvider(ModelProvider):
-    def __init__(self, config: GeminiConfig, client: genai.Client | None = None) -> None:
+    def __init__(
+        self,
+        config: GeminiConfig,
+        client: genai.Client | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
         self.config = config
         self._owns_client = client is None
         if client is None:
@@ -92,7 +98,7 @@ class GeminiProvider(ModelProvider):
                 base_url=str(config.base_url) if config.base_url else None,
                 timeout=config.timeout_seconds,
             )
-            client = genai.Client(api_key=config.api_key(), http_options=options)
+            client = genai.Client(api_key=config.api_key(environ), http_options=options)
         self._client = client
 
     @property

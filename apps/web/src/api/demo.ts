@@ -267,7 +267,7 @@ function seed(): DemoState {
       providerConnectionId: OPENAI_CONNECTION_ID,
       modelId: "gpt-4.1-mini",
       displayName: "GPT-4.1 mini",
-      capabilities: { tools: true, vision: true, context: 128000 },
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
       available: true,
       discoveredAt: minutesAgo(60 * 24 * 10),
       lastSeenAt: minutesAgo(60 * 2),
@@ -277,7 +277,7 @@ function seed(): DemoState {
       providerConnectionId: OPENAI_CONNECTION_ID,
       modelId: "gpt-4.1",
       displayName: "GPT-4.1",
-      capabilities: { tools: true, vision: true, context: 128000 },
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
       available: true,
       discoveredAt: minutesAgo(60 * 24 * 10),
       lastSeenAt: minutesAgo(60 * 2),
@@ -287,7 +287,7 @@ function seed(): DemoState {
       providerConnectionId: ANTHROPIC_CONNECTION_ID,
       modelId: "claude-sonnet-4-5",
       displayName: "Claude Sonnet 4.5",
-      capabilities: { tools: true, vision: true, context: 200000 },
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
       available: true,
       discoveredAt: minutesAgo(60 * 24 * 12),
       lastSeenAt: minutesAgo(60 * 4),
@@ -297,7 +297,7 @@ function seed(): DemoState {
       providerConnectionId: ANTHROPIC_CONNECTION_ID,
       modelId: "claude-haiku-4-5",
       displayName: "Claude Haiku 4.5",
-      capabilities: { tools: true, vision: false, context: 200000 },
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: false },
       available: false,
       discoveredAt: minutesAgo(60 * 24 * 12),
       lastSeenAt: minutesAgo(60 * 24),
@@ -307,7 +307,7 @@ function seed(): DemoState {
       providerConnectionId: GEMINI_CONNECTION_ID,
       modelId: "gemini-2.5-flash",
       displayName: "Gemini 2.5 Flash",
-      capabilities: { tools: true, vision: true, context: 1000000 },
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
       available: true,
       discoveredAt: minutesAgo(60 * 24 * 8),
       lastSeenAt: minutesAgo(60 * 8),
@@ -317,7 +317,7 @@ function seed(): DemoState {
       providerConnectionId: OLLAMA_CONNECTION_ID,
       modelId: "qwen2.5-coder:7b",
       displayName: "Qwen2.5 Coder 7B",
-      capabilities: { tools: false, vision: false, context: 32000 },
+      capabilities: { streaming: true, toolCalls: false, structuredOutput: false },
       available: true,
       discoveredAt: minutesAgo(60 * 24 * 6),
       lastSeenAt: minutesAgo(60 * 12),
@@ -390,28 +390,61 @@ function seed(): DemoState {
       ),
       makeEvent(
         "model.requested",
-        { provider: "openai", model: "gpt-4.1-mini", inputTokens: 1840 },
+        { provider: "openai", model: "gpt-4.1-mini", requestId: "demo-completed-req-1" },
+        minutesAgo(95),
+      ),
+      makeEvent(
+        "model.responded",
+        {
+          requestId: "demo-completed-req-1",
+          decisionType: "tool_calls",
+          finishReason: "tool_calls",
+          toolNames: ["web_search"],
+          usage: { input_tokens: 1840, output_tokens: 220 },
+        },
         minutesAgo(95),
       ),
       makeEvent(
         "tool.started",
         {
-          tool: "web_search",
+          toolCallId: "demo-completed-tool-1",
+          toolName: "web_search",
           arguments: { query: "Postgres row level security multi tenant tradeoffs" },
         },
         minutesAgo(94),
       ),
       makeEvent(
         "tool.completed",
-        { tool: "web_search", resultCount: 6, durationMs: 1240 },
+        {
+          toolCallId: "demo-completed-tool-1",
+          toolName: "web_search",
+          durationMs: 1240,
+          output: "6 relevant results on PostgreSQL row-level security trade-offs.",
+        },
         minutesAgo(94),
+      ),
+      makeEvent(
+        "model.responded",
+        {
+          requestId: "demo-completed-req-2",
+          decisionType: "final",
+          finishReason: "stop",
+          toolNames: [],
+          usage: { input_tokens: 4280, output_tokens: 720 },
+        },
+        minutesAgo(91),
       ),
       makeEvent(
         "execution.completed",
         {
           output:
             "Row-level security is a good fit when tenants share a Postgres cluster and queries can be consistently scoped through a request context. Application-layer tenancy is simpler to implement but requires strict discipline in every query path. For Kairo, use RLS as the database boundary and keep application checks as defence in depth.",
-          tokens: { input: 6120, output: 940 },
+          iterations: 3,
+          modelRequests: 2,
+          toolCalls: 1,
+          usage: { input_tokens: 6120, output_tokens: 940 },
+          checkpointCount: 0,
+          lastCheckpointId: null,
         },
         minutesAgo(90),
       ),
@@ -430,12 +463,27 @@ function seed(): DemoState {
       ),
       makeEvent(
         "model.requested",
-        { provider: "anthropic", model: "claude-sonnet-4-5", inputTokens: 2210 },
+        { provider: "anthropic", model: "claude-sonnet-4-5", requestId: "demo-running-req-1" },
+        minutesAgo(2),
+      ),
+      makeEvent(
+        "model.responded",
+        {
+          requestId: "demo-running-req-1",
+          decisionType: "tool_calls",
+          finishReason: "tool_calls",
+          toolNames: ["file_edit"],
+          usage: { input_tokens: 2210, output_tokens: 315 },
+        },
         minutesAgo(2),
       ),
       makeEvent(
         "tool.started",
-        { tool: "file_edit", arguments: { path: "apps/web/src/pages/SettingsPage.tsx" } },
+        {
+          toolCallId: "demo-running-tool-1",
+          toolName: "file_edit",
+          arguments: { path: "apps/web/src/pages/SettingsPage.tsx" },
+        },
         minutesAgo(1),
       ),
     ],
@@ -453,14 +501,21 @@ function seed(): DemoState {
       ),
       makeEvent(
         "model.requested",
-        { provider: "gemini", model: "gemini-2.5-flash", inputTokens: 920 },
+        { provider: "gemini", model: "gemini-2.5-flash", requestId: "demo-failed-req-1" },
         minutesAgo(60 * 20),
       ),
       makeEvent(
         "execution.failed",
         {
-          code: "provider_rate_limited",
-          message: "The provider rate limit was reached before a completion was returned.",
+          error: {
+            code: "provider_rate_limited",
+            message: "The provider rate limit was reached before a completion was returned.",
+          },
+          reason: "model_error",
+          errorKind: "expected",
+          iterations: 1,
+          modelRequests: 1,
+          toolCalls: 0,
         },
         minutesAgo(60 * 20 - 4),
       ),
@@ -606,55 +661,123 @@ function resolveRoute(
     const caps = record(modelRecord?.capabilities);
     return {
       streaming: caps.streaming !== false,
-      toolCalls: caps.tools === true,
-      structuredOutput: caps.structured_output === true,
+      toolCalls: caps.toolCalls === true,
+      structuredOutput: caps.structuredOutput === true,
     };
   };
-  const primary: TaskRouteCandidate | null =
-    provider && model && warnings.length === 0 && connection
-      ? {
-          provider,
-          model,
-          displayName: discovered?.displayName || model,
-          providerConnectionId: connection.id,
-          capabilities: candidateCapabilities(discovered),
-          score: 10,
-          reason: `Selected for ${kind} work.`,
-          warnings: [],
-        }
-      : null;
-  const fallbacks: TaskRouteCandidate[] = connection
-    ? state.models
-        .filter(
-          (m) => m.available && m.providerConnectionId === connection.id && m.modelId !== model,
-        )
-        .sort((a, b) => a.modelId.localeCompare(b.modelId))
-        .slice(0, 3)
-        .map((m) => ({
-          provider: connection.type,
-          model: m.modelId,
-          displayName: m.displayName || m.modelId,
-          providerConnectionId: connection.id,
-          capabilities: candidateCapabilities(m),
-          score: 5,
-          reason: "Compatible fallback model.",
-          warnings: [],
-        }))
-    : [];
   const complexity = task.length > 240 ? "complex" : task.length > 80 ? "moderate" : "simple";
   const requiresTools = /(code|build|implement|debug|refactor|test|fix|repository|file)/.test(
     task.toLowerCase(),
   );
+  const requiredCapabilities: Array<"tools" | "streaming" | "structured_output"> = [];
+  if (requiresTools) requiredCapabilities.push("tools");
+  if (complexity !== "simple" || kind === "coding") requiredCapabilities.push("streaming");
+  if (kind === "research" || /json|structured/.test(task.toLowerCase())) {
+    requiredCapabilities.push("structured_output");
+  }
+  const candidateIncompatibilities = (
+    capabilities: ReturnType<typeof candidateCapabilities>,
+  ): string[] => {
+    const issues: string[] = [];
+    if (requiredCapabilities.includes("tools") && !capabilities.toolCalls) {
+      issues.push("Model does not support tool calls required by this task.");
+    }
+    if (requiredCapabilities.includes("streaming") && !capabilities.streaming) {
+      issues.push("Model does not support streaming for this task.");
+    }
+    if (requiredCapabilities.includes("structured_output") && !capabilities.structuredOutput) {
+      issues.push("Model does not advertise structured output support.");
+    }
+    return issues;
+  };
+  const primary: TaskRouteCandidate | null =
+    provider && model && warnings.length === 0 && connection
+      ? (() => {
+          const capabilities = candidateCapabilities(discovered);
+          const incompatibilities = candidateIncompatibilities(capabilities);
+          return {
+            provider,
+            model,
+            displayName: discovered?.displayName || model,
+            providerConnectionId: connection.id,
+            capabilities,
+            score: 10,
+            reason: `Selected for ${kind} work.`,
+            incompatibilities,
+            warnings: [...incompatibilities],
+          };
+        })()
+      : null;
+  const manualSelection = Boolean(
+    manual?.provider || manual?.model || manual?.providerConnectionId,
+  );
+  const fallbacks: TaskRouteCandidate[] =
+    connection && !manualSelection
+      ? state.models
+          .filter(
+            (m) =>
+              m.available &&
+              m.providerConnectionId === connection.id &&
+              m.modelId !== model &&
+              candidateIncompatibilities(candidateCapabilities(m)).length === 0,
+          )
+          .sort((a, b) => a.modelId.localeCompare(b.modelId))
+          .slice(0, 3)
+          .map((m) => {
+            const capabilities = candidateCapabilities(m);
+            const incompatibilities = candidateIncompatibilities(capabilities);
+            return {
+              provider: connection.type,
+              model: m.modelId,
+              displayName: m.displayName || m.modelId,
+              providerConnectionId: connection.id,
+              capabilities,
+              score: 5,
+              reason: "Compatible fallback model.",
+              incompatibilities,
+              warnings: [...incompatibilities],
+            };
+          })
+      : [];
+  if (primary && manualSelection && primary.incompatibilities.length > 0) {
+    const details = primary.incompatibilities.join(" ");
+    const reason = `Manual model selection is not available: ${details}`;
+    return {
+      mode: "manual",
+      taskKind: kind,
+      analysis: {
+        kind,
+        complexity,
+        requiresTools,
+        estimatedContextTokens: Math.max(1, Math.ceil(task.length * 1.3)),
+        requiredCapabilities,
+      },
+      agent: selected
+        ? {
+            id: selected.id,
+            name: selected.name,
+            status: selected.status,
+          }
+        : null,
+      provider,
+      model,
+      providerConnectionId: connection?.id ?? null,
+      primary: null,
+      fallbacks: [],
+      reason,
+      compatible: false,
+      warnings: [reason, ...warnings],
+    };
+  }
   return {
-    mode:
-      manual?.provider || manual?.model || manual?.providerConnectionId ? "manual" : "automatic",
+    mode: manualSelection ? "manual" : "automatic",
     taskKind: kind,
     analysis: {
       kind,
       complexity,
       requiresTools,
       estimatedContextTokens: Math.max(1, Math.ceil(task.length * 1.3)),
-      requiredCapabilities: requiresTools ? ["tools"] : [],
+      requiredCapabilities,
     },
     agent: selected
       ? {
@@ -671,8 +794,8 @@ function resolveRoute(
     reason: manual
       ? "You chose this agent, provider, and model for the task."
       : `Kairo matched this ${kind} task to ${selected?.name ?? "the best available agent"}.`,
-    compatible: warnings.length === 0,
-    warnings,
+    compatible: warnings.length === 0 && (primary?.incompatibilities.length ?? 0) === 0,
+    warnings: [...warnings, ...(primary?.incompatibilities ?? [])],
   };
 }
 
@@ -683,64 +806,156 @@ export async function resetDemoState(): Promise<void> {
 export async function advanceDemoExecution(executionId: string): Promise<void> {
   const state = load();
   const execution = state.executions.find((e) => e.id === executionId);
-  if (!execution || ["completed", "failed", "cancelled"].includes(execution.status)) return;
-  const events = state.events[executionId] ?? [];
-  const step = events.length;
+  if (
+    !execution ||
+    ["completed", "failed", "cancelled", "waiting_for_user"].includes(execution.status)
+  ) {
+    return;
+  }
   const now = new Date().toISOString();
-  let event: ExecutionEvent | null = null;
+  const events = state.events[executionId] ?? [];
+  state.events[executionId] = events;
 
-  if (step === 1) {
+  if (execution.status === "cancelling") {
+    execution.status = "cancelled";
+    execution.finishedAt = now;
+    execution.updatedAt = now;
+    events.push(
+      makeEvent(
+        "execution.cancelled",
+        { reason: execution.cancellationReason ?? "cancelled" },
+        now,
+        "control-plane",
+      ),
+    );
+    save(state);
+    return;
+  }
+
+  if (execution.cancellationRequestedAt) return;
+
+  const emitted: ExecutionEvent[] = [];
+  const toolStarts = events.filter((e) => e.type === "tool.started");
+  const toolCompletions = events.filter(
+    (e) => e.type === "tool.completed" || e.type === "tool.failed",
+  );
+  const demoTools = [
+    {
+      toolName: "file_read",
+      arguments: { path: "README.md" },
+      output: "Read 142 lines of README.md",
+      durationMs: 310,
+    },
+    {
+      toolName: "file_edit",
+      arguments: { path: "src/App.tsx", change: "add requested behaviour" },
+      output: "Updated 1 file (src/App.tsx)",
+      durationMs: 860,
+    },
+  ];
+
+  const firstTool = demoTools[0];
+  if (!firstTool) return;
+
+  if (!events.some((e) => e.type === "agent.started")) {
     execution.status = "starting";
     execution.startedAt = now;
-    event = makeEvent(
-      "agent.started",
-      { agentId: execution.agentId, harnessVersion: "0.1.0" },
-      now,
+    emitted.push(
+      makeEvent("agent.started", { agentId: execution.agentId, harnessVersion: "0.1.0" }, now),
     );
-  } else if (step === 2) {
+  } else if (!events.some((e) => e.type === "model.responded")) {
     execution.status = "running";
-    event = makeEvent(
-      "model.requested",
-      { provider: "anthropic", model: "claude-sonnet-4-5", inputTokens: 1840 },
-      now,
+    if (!events.some((e) => e.type === "model.requested")) {
+      emitted.push(
+        makeEvent(
+          "model.requested",
+          { provider: "anthropic", model: "claude-sonnet-4-5", requestId: `${executionId}-req-1` },
+          now,
+        ),
+      );
+    }
+    emitted.push(
+      makeEvent(
+        "model.responded",
+        {
+          requestId: `${executionId}-req-1`,
+          decisionType: "tool_calls",
+          finishReason: "tool_calls",
+          toolNames: ["file_read"],
+          usage: { input_tokens: 1840, output_tokens: 220 },
+        },
+        now,
+      ),
     );
-  } else if (step === 3) {
-    event = makeEvent("tool.started", { tool: "file_read", arguments: { path: "README.md" } }, now);
-  } else if (step === 4) {
-    event = makeEvent(
-      "tool.completed",
-      { tool: "file_read", durationMs: 310, result: "Read 142 lines" },
-      now,
+  } else if (toolStarts.length < demoTools.length && toolCompletions.length >= toolStarts.length) {
+    execution.status = "running";
+    const spec = demoTools[toolStarts.length] ?? firstTool;
+    emitted.push(
+      makeEvent(
+        "tool.started",
+        {
+          toolCallId: `${executionId}-tool-${toolStarts.length + 1}`,
+          toolName: spec.toolName,
+          arguments: spec.arguments,
+        },
+        now,
+      ),
     );
-  } else if (step === 5) {
-    event = makeEvent(
-      "tool.started",
-      { tool: "file_edit", arguments: { path: "src/App.tsx", change: "add requested behaviour" } },
-      now,
-    );
-  } else if (step === 6) {
-    event = makeEvent(
-      "tool.completed",
-      { tool: "file_edit", durationMs: 860, result: "Updated 1 file" },
-      now,
+  } else if (toolCompletions.length < toolStarts.length) {
+    const completedIds = new Set(toolCompletions.map((e) => string(record(e.payload).toolCallId)));
+    const open = [...toolStarts]
+      .reverse()
+      .find((e) => !completedIds.has(string(record(e.payload).toolCallId)));
+    const openId = open ? string(record(open.payload).toolCallId) : `${executionId}-tool-1`;
+    const openName = open ? string(record(open.payload).toolName, "file_read") : "file_read";
+    const spec = demoTools.find((t) => t.toolName === openName) ?? firstTool;
+    emitted.push(
+      makeEvent(
+        "tool.completed",
+        {
+          toolCallId: openId,
+          toolName: openName,
+          durationMs: spec.durationMs,
+          output: spec.output,
+        },
+        now,
+      ),
     );
   } else {
     execution.status = "completed";
     execution.finishedAt = now;
-    event = makeEvent(
-      "execution.completed",
-      {
-        output: `Demo execution finished. Kairo selected an agent and model, prepared an isolated workspace, and completed the requested work for: "${execution.task}". Connect a control plane to run real executions.`,
-        files: [{ path: "src/App.tsx", action: "modified" }],
-        tokens: { input: 4820, output: 710 },
-      },
-      now,
+    emitted.push(
+      makeEvent(
+        "model.responded",
+        {
+          requestId: `${executionId}-req-2`,
+          decisionType: "final",
+          finishReason: "stop",
+          toolNames: [],
+          usage: { input_tokens: 4820, output_tokens: 710 },
+        },
+        now,
+      ),
+    );
+    emitted.push(
+      makeEvent(
+        "execution.completed",
+        {
+          output: `Demo execution finished. Kairo selected an agent and model, prepared an isolated workspace, and completed the requested work for: "${execution.task}". Connect a control plane to run real executions.`,
+          iterations: 3,
+          modelRequests: 2,
+          toolCalls: toolCompletions.length,
+          usage: { input_tokens: 4820, output_tokens: 710 },
+          checkpointCount: 0,
+          lastCheckpointId: null,
+        },
+        now,
+      ),
     );
   }
 
-  if (event) events.push(event);
+  events.push(...emitted);
   execution.updatedAt = now;
-  state.events[executionId] = events;
   save(state);
 }
 
@@ -875,58 +1090,109 @@ export async function demoApi<T>(
           400,
         );
       }
-      const found = state.executions.find((e) => e.id === id);
-      if (!found) throw new Error("Execution not found");
-      const now = new Date().toISOString();
-      if (
-        [
-          "queued",
-          "analysing",
-          "routing",
-          "starting",
-          "running",
-          "waiting_for_tool",
-          "recovering",
-          "waiting_for_user",
-          "cancelling",
-        ].includes(found.status)
-      ) {
-        found.status = "waiting_for_user";
-        found.updatedAt = now;
-        const events = state.events[id] ?? [];
-        events.push(
-          makeEvent(
-            "execution.generation.interrupted",
-            { reason: string(body.reason, "interrupted by user") },
-            now,
-            "control-plane",
-          ),
+      const rawReason = body.reason === undefined ? undefined : string(body.reason);
+      if (rawReason !== undefined && rawReason.trim().length > 500) {
+        throw new ApiError(
+          { code: "VALIDATION_ERROR", message: "Interrupt reason is too long" },
+          400,
         );
-        state.events[id] = events;
-        save(state);
       }
-      return respond(found as T);
-    }
-    if (resource === "executions" && id && action === "cancel" && method === "POST") {
       const found = state.executions.find((e) => e.id === id);
-      if (!found) throw new Error("Execution not found");
+      if (!found) {
+        throw new ApiError({ code: "NOT_FOUND", message: "Execution not found" }, 404);
+      }
+      if (["completed", "failed", "cancelled"].includes(found.status)) {
+        throw new ApiError(
+          { code: "EXECUTION_FINISHED", message: "Execution is already finished" },
+          409,
+        );
+      }
+      if (found.cancellationRequestedAt || found.status === "cancelling") {
+        throw new ApiError(
+          {
+            code: "EXECUTION_CANCELLING",
+            message: "Execution cancellation is already in progress",
+          },
+          409,
+        );
+      }
+      if (found.status === "waiting_for_user") {
+        return respond(found as T);
+      }
+      if (["queued", "analysing", "routing"].includes(found.status)) {
+        throw new ApiError(
+          {
+            code: "EXECUTION_NOT_LEASED",
+            message: "Execution does not have an active job lease to interrupt",
+          },
+          409,
+        );
+      }
       const now = new Date().toISOString();
-      found.status = "cancelled";
-      found.cancellationRequestedAt = now;
-      found.cancellationReason = string(body.reason, "Cancelled from Kairo UI");
-      found.finishedAt = now;
+      found.status = "waiting_for_user";
       found.updatedAt = now;
       const events = state.events[id] ?? [];
       events.push(
         makeEvent(
-          "execution.cancelled",
-          { reason: found.cancellationReason },
+          "execution.generation.interrupted",
+          { reason: rawReason?.trim() || "user_interrupt" },
           now,
-          "control-plane",
+          "harness",
         ),
       );
       state.events[id] = events;
       save(state);
+      return respond(found as T);
+    }
+    if (resource === "executions" && id && action === "cancel" && method === "POST") {
+      const found = state.executions.find((e) => e.id === id);
+      if (!found) {
+        throw new ApiError({ code: "NOT_FOUND", message: "Execution not found" }, 404);
+      }
+      if (["completed", "failed", "cancelled"].includes(found.status)) {
+        throw new ApiError(
+          { code: "EXECUTION_FINISHED", message: "Execution is already finished" },
+          409,
+        );
+      }
+      const rawReason = body.reason === undefined ? undefined : string(body.reason);
+      if (rawReason !== undefined && rawReason.trim().length > 500) {
+        throw new ApiError(
+          { code: "VALIDATION_ERROR", message: "Cancellation reason is too long" },
+          400,
+        );
+      }
+      const reason = rawReason?.trim() || "Cancelled from Kairo UI";
+      const now = new Date().toISOString();
+      const events = state.events[id] ?? [];
+      state.events[id] = events;
+
+      if (found.status === "queued") {
+        found.status = "cancelled";
+        found.cancellationRequestedAt = now;
+        found.cancellationReason = reason;
+        found.finishedAt = now;
+        found.updatedAt = now;
+        events.push(
+          makeEvent(
+            "execution.cancelled",
+            { reason: found.cancellationReason },
+            now,
+            "control-plane",
+          ),
+        );
+        save(state);
+        return respond(found as T);
+      }
+
+      if (!found.cancellationRequestedAt) {
+        found.cancellationRequestedAt = now;
+        found.cancellationReason = reason;
+        found.status = "cancelling";
+        found.updatedAt = now;
+        events.push(makeEvent("execution.cancelling", { reason }, now, "control-plane"));
+        save(state);
+      }
       return respond(found as T);
     }
     if (resource === "executions" && id && method === "GET") {

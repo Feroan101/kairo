@@ -32,6 +32,7 @@ import { useDrafts } from "../store/drafts";
 import { usePreferences } from "../store/preferences";
 
 type ToolCall = {
+  id: string;
   name: string;
   status: "running" | "complete" | "failed";
   startedAt: string;
@@ -247,30 +248,42 @@ export function ExecutionDetailPage() {
   const toolCalls = useMemo(() => {
     const calls = new Map<string, ToolCall>();
     for (const ev of eventList) {
+      if (ev.type !== "tool.started" && ev.type !== "tool.completed" && ev.type !== "tool.failed") {
+        continue;
+      }
       const payload = asRecord(ev.payload);
-      const name = asString(payload.tool);
+      const name = asString(payload.toolName) || asString(payload.tool);
       if (!name) continue;
-      const current = calls.get(name) ?? {
+      const id = asString(payload.toolCallId) || `${name}:${ev.occurredAt}`;
+      const current = calls.get(id) ?? {
+        id,
         name,
         status: "running" as const,
         startedAt: ev.occurredAt,
-        args: JSON.stringify(payload.arguments ?? {}, null, 2),
+        args: payload.arguments !== undefined ? JSON.stringify(payload.arguments, null, 2) : "",
       };
+      if (payload.arguments !== undefined) {
+        current.args = JSON.stringify(payload.arguments, null, 2);
+      }
       if (ev.type === "tool.completed") {
         current.status = "complete";
         current.finishedAt = ev.occurredAt;
         current.durationMs = asNumber(payload.durationMs) ?? undefined;
         current.result =
-          typeof payload.result === "string"
-            ? payload.result
-            : JSON.stringify(payload.result ?? {}, null, 2);
+          typeof payload.output === "string"
+            ? payload.output
+            : JSON.stringify(payload.output ?? {}, null, 2);
       }
       if (ev.type === "tool.failed") {
         current.status = "failed";
         current.finishedAt = ev.occurredAt;
-        current.result = asString(payload.message, JSON.stringify(payload));
+        current.durationMs = asNumber(payload.durationMs) ?? current.durationMs;
+        current.result = asString(
+          asRecord(payload.error).message,
+          asString(payload.message, JSON.stringify(payload.error ?? payload)),
+        );
       }
-      calls.set(name, current);
+      calls.set(id, current);
     }
     return Array.from(calls.values());
   }, [eventList]);
@@ -286,17 +299,12 @@ export function ExecutionDetailPage() {
   const chartData = useMemo(
     () =>
       eventList.flatMap((ev, index) => {
-        const payload = asRecord(ev.payload);
-        const directInput = asNumber(payload.inputTokens);
-        const nested = asRecord(payload.tokens);
-        if (directInput === null && Object.keys(nested).length === 0) return [];
-        return [
-          {
-            label: `#${index + 1}`,
-            input: directInput ?? asNumber(nested.input) ?? 0,
-            output: asNumber(nested.output) ?? 0,
-          },
-        ];
+        if (ev.type !== "model.responded") return [];
+        const usage = asRecord(asRecord(ev.payload).usage);
+        const input = asNumber(usage.input_tokens);
+        const output = asNumber(usage.output_tokens);
+        if (input === null && output === null) return [];
+        return [{ label: `#${index + 1}`, input: input ?? 0, output: output ?? 0 }];
       }),
     [eventList],
   );
@@ -453,7 +461,16 @@ export function ExecutionDetailPage() {
             ) : (
               <div className="mt-3 rounded-xl border border-dashed border-line p-4 text-sm text-muted">
                 {failed
-                  ? asString(asRecord(failed.payload).message, "Execution did not produce output.")
+                  ? asString(
+                      asRecord(asRecord(failed.payload).error).message,
+                      asString(
+                        asRecord(failed.payload).message,
+                        asString(
+                          asRecord(failed.payload).reason,
+                          "Execution did not produce output.",
+                        ),
+                      ),
+                    )
                   : "Output will appear when the execution completes."}
               </div>
             )}
@@ -468,7 +485,7 @@ export function ExecutionDetailPage() {
             </div>
             <div className="space-y-2">
               {toolCalls.map((call) => (
-                <div key={call.name} className="rounded-xl border border-line bg-bg/40 p-3">
+                <div key={call.id} className="rounded-xl border border-line bg-bg/40 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-sm">{call.name}</span>
                     <Badge
@@ -485,13 +502,14 @@ export function ExecutionDetailPage() {
                   </div>
                   <div className="mt-2 text-xs text-muted">
                     Started {new Date(call.startedAt).toLocaleTimeString()}
-                    {call.durationMs ? ` · ${call.durationMs}ms` : ""}
+                    {call.durationMs !== undefined ? ` · ${call.durationMs}ms` : ""}
                   </div>
                   <details className="mt-2 text-xs text-muted">
                     <summary className="cursor-pointer">Arguments / result</summary>
                     <pre className="mt-2 overflow-auto rounded-md border border-line bg-bg p-2">
                       {call.args}
-                      {call.result ? `\n\n${call.result}` : ""}
+                      {call.args && call.result ? "\n\n" : ""}
+                      {call.result ?? ""}
                     </pre>
                   </details>
                 </div>

@@ -44,6 +44,7 @@ const ModelCandidateSchema = Type.Object(
     }),
     score: Type.Number(),
     reason: Type.String(),
+    incompatibilities: Type.Array(Type.String()),
     warnings: Type.Array(Type.String()),
   },
   { additionalProperties: false },

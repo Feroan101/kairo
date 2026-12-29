@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { RuntimeError } from "./errors.ts";
-import type { ContainerSpec, RuntimeContainerState } from "./types.ts";
+import type { ContainerExecOptions, ContainerSpec, RuntimeContainerState } from "./types.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const LABEL_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -10,6 +10,31 @@ const IMAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$/;
 
 function invalid(message: string): never {
   throw new RuntimeError("INVALID_CONTAINER_SPEC", message);
+}
+
+function validateChannel(
+  channel: { hostPath: string; containerPath: string },
+  expectedContainerPath: string,
+  name: string,
+  workspaceHostPath: string,
+): void {
+  if (!isAbsolute(channel.hostPath) || channel.hostPath.includes("\0")) {
+    invalid(`${name} channel host path is invalid`);
+  }
+  if (channel.containerPath !== expectedContainerPath) {
+    invalid(`${name} channel container path must be ${expectedContainerPath}`);
+  }
+  if (
+    channel.hostPath === workspaceHostPath ||
+    channel.hostPath.startsWith(`${workspaceHostPath}/`) ||
+    workspaceHostPath.startsWith(`${channel.hostPath}/`)
+  ) {
+    invalid(`${name} channel must be outside the execution workspace`);
+  }
+}
+
+function pathsOverlap(left: string, right: string): boolean {
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 }
 
 function validateUuid(name: string, value: string): void {
@@ -91,21 +116,34 @@ export function validateContainerSpec(spec: ContainerSpec): void {
   }
 
   if (spec.controlChannel) {
-    const control = spec.controlChannel;
-    if (!isAbsolute(control.hostPath) || control.hostPath.includes("\0")) {
-      invalid("control channel host path is invalid");
-    }
-    if (control.containerPath !== "/kairo-control") {
-      invalid("control channel container path must be /kairo-control");
-    }
-    const workspacePrefix = `${spec.workspace.hostPath}/`;
-    if (
-      control.hostPath === spec.workspace.hostPath ||
-      control.hostPath.startsWith(workspacePrefix) ||
-      spec.workspace.hostPath.startsWith(`${control.hostPath}/`)
-    ) {
-      invalid("control channel must be outside the execution workspace");
-    }
+    validateChannel(spec.controlChannel, "/kairo-control", "control", spec.workspace.hostPath);
+  }
+  if (spec.outputChannel) {
+    validateChannel(spec.outputChannel, "/kairo-output", "output", spec.workspace.hostPath);
+  }
+  if (spec.ipcChannel) {
+    validateChannel(spec.ipcChannel, "/kairo-ipc", "ipc", spec.workspace.hostPath);
+  }
+  if (
+    spec.controlChannel &&
+    spec.outputChannel &&
+    pathsOverlap(spec.controlChannel.hostPath, spec.outputChannel.hostPath)
+  ) {
+    invalid("output channel must be separate from the control channel");
+  }
+  if (
+    spec.controlChannel &&
+    spec.ipcChannel &&
+    pathsOverlap(spec.controlChannel.hostPath, spec.ipcChannel.hostPath)
+  ) {
+    invalid("ipc channel must be separate from the control channel");
+  }
+  if (
+    spec.outputChannel &&
+    spec.ipcChannel &&
+    pathsOverlap(spec.outputChannel.hostPath, spec.ipcChannel.hostPath)
+  ) {
+    invalid("ipc channel must be separate from the output channel");
   }
 
   if (spec.resources.cpuCores < 0.1 || spec.resources.cpuCores > 64) {
@@ -132,6 +170,45 @@ export function validateContainerSpec(spec: ContainerSpec): void {
 
   validateEnvironment(spec.environment);
   validateLabels(spec.labels, "labels");
+}
+
+export function validateContainerExec(options: ContainerExecOptions): void {
+  if (options.command.length === 0 || options.command.length > 256) {
+    invalid("exec command must contain between 1 and 256 arguments");
+  }
+  let commandBytes = 0;
+  for (const argument of options.command) {
+    if (typeof argument !== "string" || argument.length === 0 || argument.includes("\0")) {
+      invalid("exec command contains an invalid argument");
+    }
+    commandBytes += Buffer.byteLength(argument, "utf8");
+  }
+  if (commandBytes > 65_536) {
+    invalid("exec command exceeds the maximum size");
+  }
+  if (!CONTAINER_USER_PATTERN.test(options.user)) {
+    invalid("exec user must be a numeric non-root uid:gid");
+  }
+  const [, uid, gid] = CONTAINER_USER_PATTERN.exec(options.user) ?? [];
+  if (uid === "0" || gid === "0") {
+    invalid("exec user must not be root");
+  }
+  if (
+    options.workingDir !== undefined &&
+    (!isAbsolute(options.workingDir) || options.workingDir.includes("\0"))
+  ) {
+    invalid("exec workingDir must be an absolute path without NUL bytes");
+  }
+  if (options.environment) {
+    validateEnvironment(options.environment);
+  }
+  if (
+    !Number.isFinite(options.timeoutMs) ||
+    options.timeoutMs < 100 ||
+    options.timeoutMs > 3_600_000
+  ) {
+    invalid("exec timeoutMs must be between 100 and 3600000");
+  }
 }
 
 export function validateManagedContainer(

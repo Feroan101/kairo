@@ -94,6 +94,9 @@ class EventEmitter:
         correlation_id: UUID,
         sink: EventSink,
         instance_id: str | None = None,
+        job_id: UUID | None = None,
+        organization_id: UUID | None = None,
+        attempt: int = 0,
     ) -> None:
         if not execution_id:
             raise ConfigError("execution_id is required")
@@ -101,6 +104,9 @@ class EventEmitter:
         self.correlation_id = correlation_id
         self.sink = sink
         self.instance_id = instance_id or str(execution_id)
+        self.job_id = job_id
+        self.organization_id = organization_id
+        self.attempt = attempt
 
     async def emit(
         self,
@@ -109,6 +115,14 @@ class EventEmitter:
         *,
         causation_id: str | None = None,
     ) -> str:
+        identity = {
+            "executionId": str(self.execution_id),
+            "jobId": str(self.job_id) if self.job_id is not None else None,
+            "organizationId": str(self.organization_id)
+            if self.organization_id is not None
+            else None,
+            "attempt": self.attempt,
+        }
         event = EventEnvelope(
             eventId=str(uuid4()),
             type=event_type,
@@ -117,7 +131,7 @@ class EventEmitter:
             correlationId=str(self.correlation_id),
             causationId=causation_id,
             source=Source(component="kairo-harness", instanceId=self.instance_id),
-            payload=redact_payload(payload),
+            payload={**redact_payload(payload), **identity},
         )
         envelope = to_event_envelope(event.model_dump(mode="json", exclude_none=True))
         await self.sink.emit(envelope)

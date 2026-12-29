@@ -71,9 +71,9 @@ function capabilityLabels(model?: ProviderModel | null): string[] {
   if (!model) return [];
   const caps = model.capabilities ?? {};
   const result: string[] = [];
-  if (caps.tools === true) result.push("tool calls");
-  if (caps.vision === true) result.push("vision");
-  if (typeof caps.context === "number") result.push(`${Math.round(caps.context / 1000)}k context`);
+  if (caps.toolCalls === true) result.push("tool calls");
+  if (caps.structuredOutput === true) result.push("structured output");
+  if (caps.streaming === true) result.push("streaming");
   return result;
 }
 

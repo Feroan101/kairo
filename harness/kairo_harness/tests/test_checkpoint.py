@@ -82,6 +82,9 @@ def test_checkpoint_state_is_serializable_and_preserves_completed_tool_reference
     ]
     assert checkpoint_events
     assert set(checkpoint_events[0].payload) == {
+        "jobId",
+        "organizationId",
+        "attempt",
         "executionId",
         "agentId",
         "checkpointId",

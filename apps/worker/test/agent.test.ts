@@ -38,6 +38,7 @@ function config(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
     pollIntervalMs: 10,
     outputTailBytes: 4_096,
     network: "none",
+    toolUser: { uid: 20_002, gid: 20_001 },
     credentialInjection: false,
     maxConcurrentExecutions: 4,
     leaseRenewIntervalMs: 1_000,

@@ -67,7 +67,7 @@ beforeAll(async () => {
     },
     workerHeartbeatIntervalSeconds: 1,
     workerHeartbeatTimeoutSeconds: 30,
-    workerStaleCheckIntervalMs: 50,
+    workerStaleCheckIntervalMs: 60_000,
     jobLeaseDurationSeconds: 30,
   });
   await app.listen({ host: "127.0.0.1", port: 0 });

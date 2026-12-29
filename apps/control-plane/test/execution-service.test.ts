@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAgent, updateAgent } from "../src/agents/service.ts";
 import {
@@ -14,7 +14,7 @@ import {
   getExecutionAccess,
 } from "../src/executions/authorization.ts";
 import { normalizeHarnessExecution } from "../src/executions/harness.ts";
-import { resolveTaskRoute } from "../src/executions/routing.ts";
+import { resolveTaskRoute, STARTER_AGENT_MODEL } from "../src/executions/routing.ts";
 import {
   createExecution,
   getExecution,
@@ -216,6 +216,12 @@ describe("execution service", () => {
     expect(execution.executionPlan?.selectedAgentId).toBe(execution.agentId);
     expect(starter?.configuration).toMatchObject({
       modelProvider: "openai",
+      model: "kairo-managed",
+      systemInstructions: expect.stringContaining("autonomous Kairo agent"),
+    });
+    expect(starter?.configuration?.providerConnectionId).toBeUndefined();
+    expect(snapshot?.harnessSpec?.model).toMatchObject({
+      provider: "openai",
       model: "auto-selected-model",
       providerConnectionId: connection.id,
     });
@@ -350,6 +356,190 @@ describe("execution service", () => {
     ).rejects.toMatchObject({ code: "MANUAL_MODEL_UNAVAILABLE" });
   });
 
+  it("rejects incompatible manual models explicitly", async () => {
+    const db = database().database;
+    const { owner, member, organization, agent } = await setupOrganization();
+    const [connection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Incompatible Manual Provider",
+        status: "active",
+        credentialCiphertext: "encrypted-test-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    if (!connection) throw new Error("Failed to create provider connection");
+    await db.db.insert(providerModels).values({
+      organizationId: organization.id,
+      providerConnectionId: connection.id,
+      providerType: "openai",
+      modelId: "no-structured-output",
+      displayName: "No Structured Output",
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: false },
+      available: true,
+    });
+
+    await expect(
+      createExecution(db, {
+        organizationId: organization.id,
+        requestedByUserId: member.id,
+        agentId: agent.id,
+        manual: { provider: "openai", model: "no-structured-output" },
+        task: "Research and compare three providers, return structured JSON",
+      }),
+    ).rejects.toMatchObject({
+      code: "MANUAL_MODEL_UNAVAILABLE",
+      message: expect.stringContaining("does not advertise structured output support"),
+    });
+  });
+
+  it("does not inherit first-task policy or instructions in the starter agent", async () => {
+    const db = database().database;
+    const { owner, member, organization, agent } = await setupOrganization();
+    await db.db.update(agents).set({ status: "archived" }).where(eq(agents.id, agent.id));
+
+    const [connection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Starter Isolation Provider",
+        status: "active",
+        credentialCiphertext: "encrypted-test-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    if (!connection) throw new Error("Failed to create provider connection");
+    await db.db.insert(providerModels).values({
+      organizationId: organization.id,
+      providerConnectionId: connection.id,
+      providerType: "openai",
+      modelId: "starter-model",
+      displayName: "Starter Model",
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+      available: true,
+    });
+
+    const coding = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: member.id,
+      task: "Implement and test a new endpoint",
+    });
+    const summary = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: member.id,
+      task: "Write a short summary",
+    });
+
+    expect(summary.agentId).toBe(coding.agentId);
+    const [starter] = await db.db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, coding.agentId))
+      .limit(1);
+    expect(starter?.configuration?.systemInstructions).toContain("autonomous Kairo agent");
+    expect(starter?.configuration?.executionPolicy).toEqual({
+      maxIterations: 8,
+      maxModelRequests: 8,
+      maxToolCalls: 4,
+      timeoutSeconds: 120,
+    });
+
+    const specs = await db.db
+      .select({ id: executions.id, harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(inArray(executions.id, [coding.id, summary.id]));
+    const codingSpec = specs.find((row) => row.id === coding.id)?.harnessSpec;
+    const summarySpec = specs.find((row) => row.id === summary.id)?.harnessSpec;
+    expect(codingSpec?.policy.maxToolCalls).toBe(6);
+    expect(codingSpec?.policy.timeoutSeconds).toBe(180);
+    expect(summarySpec?.policy.maxToolCalls).toBe(0);
+    expect(summarySpec?.policy.timeoutSeconds).toBe(180);
+    expect(codingSpec?.systemInstructions).toBe(summarySpec?.systemInstructions);
+  });
+
+  it("preserves exact provider connections for same-provider fallbacks", async () => {
+    const db = database().database;
+    const { owner, member, organization, agent } = await setupOrganization();
+    await db.db.update(agents).set({ status: "archived" }).where(eq(agents.id, agent.id));
+
+    const [primaryConnection, fallbackConnection] = await db.db
+      .insert(providerConnections)
+      .values([
+        {
+          organizationId: organization.id,
+          createdByUserId: owner.id,
+          type: "openai",
+          name: "Primary Connection",
+          status: "active",
+          credentialCiphertext: "encrypted-primary",
+          validationStatus: "valid",
+          baseUrl: "https://primary.example.com",
+        },
+        {
+          organizationId: organization.id,
+          createdByUserId: owner.id,
+          type: "openai",
+          name: "Fallback Connection",
+          status: "active",
+          credentialCiphertext: "encrypted-fallback",
+          validationStatus: "valid",
+          baseUrl: "https://fallback.example.com",
+        },
+      ])
+      .returning();
+    if (!primaryConnection || !fallbackConnection) {
+      throw new Error("Failed to create provider connections");
+    }
+    await db.db.insert(providerModels).values([
+      {
+        organizationId: organization.id,
+        providerConnectionId: primaryConnection.id,
+        providerType: "openai",
+        modelId: "model-a",
+        displayName: "Model A",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      },
+      {
+        organizationId: organization.id,
+        providerConnectionId: fallbackConnection.id,
+        providerType: "openai",
+        modelId: "model-b",
+        displayName: "Model B",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      },
+    ]);
+
+    const execution = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: member.id,
+      task: "Implement and test a new endpoint",
+    });
+    const [snapshot] = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(eq(executions.id, execution.id))
+      .limit(1);
+
+    expect(snapshot?.harnessSpec?.model.providerConnectionId).toBe(
+      execution.executionPlan?.primary.providerConnectionId,
+    );
+    expect(snapshot?.harnessSpec?.model.providerConnectionId).toBeTruthy();
+    const fallback = snapshot?.harnessSpec?.fallbackModels?.[0];
+    expect(fallback?.providerConnectionId).toBe(
+      execution.executionPlan?.fallbacks[0]?.providerConnectionId,
+    );
+    expect(fallback?.providerConnectionId).not.toBe(
+      snapshot?.harnessSpec?.model.providerConnectionId,
+    );
+  });
+
   it("preserves automatic fallbacks when prioritizing an agent's configured model", async () => {
     const db = database().database;
     const { owner, organization, agent } = await setupOrganization();
@@ -407,6 +597,264 @@ describe("execution service", () => {
     expect(route.mode).toBe("automatic");
     expect(route.primary?.model).toBe("model-b");
     expect(route.fallbacks).toEqual([expect.objectContaining({ model: "model-a" })]);
+  });
+
+  it("excludes disabled and incompatible models from automatic routes and returns no manual fallbacks", async () => {
+    const db = database().database;
+    const { owner, member, organization, agent } = await setupOrganization();
+    await db.db.update(agents).set({ status: "archived" }).where(eq(agents.id, agent.id));
+
+    const [activeConnection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Active Routing Connection",
+        status: "active",
+        credentialCiphertext: "encrypted-test-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    const [disabledConnection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Disabled Routing Connection",
+        status: "disabled",
+        credentialCiphertext: "encrypted-test-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    if (!activeConnection || !disabledConnection) {
+      throw new Error("Failed to create routing connections");
+    }
+
+    await db.db.insert(providerModels).values([
+      {
+        organizationId: organization.id,
+        providerConnectionId: disabledConnection.id,
+        providerType: "openai",
+        modelId: "disabled-model",
+        displayName: "Disabled Model",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      },
+      {
+        organizationId: organization.id,
+        providerConnectionId: activeConnection.id,
+        providerType: "openai",
+        modelId: "no-tools-model",
+        displayName: "No Tools Model",
+        capabilities: { streaming: true, toolCalls: false, structuredOutput: true },
+        available: true,
+      },
+      {
+        organizationId: organization.id,
+        providerConnectionId: activeConnection.id,
+        providerType: "openai",
+        modelId: "no-structured-model",
+        displayName: "No Structured Model",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: false },
+        available: true,
+      },
+      ...["capable-a", "capable-b"].map((modelId) => ({
+        organizationId: organization.id,
+        providerConnectionId: activeConnection.id,
+        providerType: "openai" as const,
+        modelId,
+        displayName: modelId,
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      })),
+    ]);
+
+    const codingRoute = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Implement and test a new API endpoint",
+    });
+    const codingModels = [
+      codingRoute.primary?.model,
+      ...codingRoute.fallbacks.map((candidate) => candidate.model),
+    ];
+    expect(codingRoute.compatible).toBe(true);
+    expect(codingModels).toHaveLength(3);
+    expect(codingModels).not.toContain("disabled-model");
+    expect(codingModels).not.toContain("no-tools-model");
+
+    const researchRoute = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Research and compare three providers, return structured JSON",
+    });
+    const researchModels = [
+      researchRoute.primary?.model,
+      ...researchRoute.fallbacks.map((candidate) => candidate.model),
+    ];
+    expect(researchModels).toContain("capable-a");
+    expect(researchModels).not.toContain("disabled-model");
+    expect(researchModels).not.toContain("no-structured-model");
+
+    const manualRoute = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Implement and test a new API endpoint",
+      manual: { model: "capable-a" },
+    });
+    expect(manualRoute).toMatchObject({ mode: "manual", compatible: true, fallbacks: [] });
+    expect(manualRoute.primary?.model).toBe("capable-a");
+
+    const disabledManual = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Implement and test a new API endpoint",
+      manual: { model: "disabled-model" },
+    });
+    expect(disabledManual).toMatchObject({
+      mode: "manual",
+      compatible: false,
+      primary: null,
+      fallbacks: [],
+    });
+    expect(disabledManual.reason).toContain("Provider connection is disabled.");
+
+    const manualExecution = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: member.id,
+      manual: { model: "capable-a" },
+      task: "Implement and test a new API endpoint",
+    });
+    expect(manualExecution.executionPlan?.fallbacks).toEqual([]);
+    const [manualSnapshot] = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(eq(executions.id, manualExecution.id))
+      .limit(1);
+    expect(manualSnapshot?.harnessSpec?.fallbackModels ?? []).toEqual([]);
+  });
+
+  it("keeps starter agents out of automatic selection and validates configured-model synthesis", async () => {
+    const db = database().database;
+    const { owner, member, organization, agent } = await setupOrganization();
+    await db.db.update(agents).set({ status: "archived" }).where(eq(agents.id, agent.id));
+
+    const [activeConnection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Starter Routing Connection",
+        status: "active",
+        credentialCiphertext: "encrypted-test-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    const [disabledConnection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Starter Disabled Connection",
+        status: "disabled",
+        credentialCiphertext: "encrypted-test-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    if (!activeConnection || !disabledConnection) {
+      throw new Error("Failed to create starter routing connections");
+    }
+    await db.db.insert(providerModels).values({
+      organizationId: organization.id,
+      providerConnectionId: activeConnection.id,
+      providerType: "openai",
+      modelId: "discovered-model",
+      displayName: "Discovered Model",
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+      available: true,
+    });
+
+    const starterExecution = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: member.id,
+      task: "Implement a small API endpoint and run the tests",
+    });
+    const starterId = starterExecution.agentId;
+    expect(starterId).not.toBe(agent.id);
+
+    await db.db.update(agents).set({ status: "active" }).where(eq(agents.id, agent.id));
+    const automaticRoute = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Implement a small API endpoint and run the tests",
+    });
+    expect(automaticRoute.agent?.id).toBe(agent.id);
+
+    const starterRoute = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Implement another endpoint",
+      manual: { agentId: starterId },
+    });
+    expect(starterRoute.agent?.id).toBe(starterId);
+    expect(
+      starterRoute.warnings.some((warning) => warning.includes("Agent model is unavailable")),
+    ).toBe(false);
+    expect(starterRoute.primary?.model).not.toBe(STARTER_AGENT_MODEL);
+
+    await db.db
+      .update(agents)
+      .set({
+        configuration: {
+          ...agent.configuration,
+          modelProvider: "openai",
+          model: "undiscovered-on-disabled",
+          providerConnectionId: disabledConnection.id,
+        },
+      })
+      .where(eq(agents.id, agent.id));
+    const disabledConfiguredRoute = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Implement and test a new API endpoint",
+      manual: { agentId: agent.id },
+    });
+    expect(disabledConfiguredRoute.primary?.model).not.toBe("undiscovered-on-disabled");
+
+    await db.db
+      .update(agents)
+      .set({
+        configuration: {
+          ...agent.configuration,
+          modelProvider: "openai",
+          model: "configured-only-model",
+          providerConnectionId: activeConnection.id,
+        },
+      })
+      .where(eq(agents.id, agent.id));
+    await db.db
+      .update(providerModels)
+      .set({ available: false })
+      .where(eq(providerModels.providerConnectionId, activeConnection.id));
+    const synthesizedRoute = await resolveTaskRoute(db, {
+      organizationId: organization.id,
+      userId: owner.id,
+      task: "Implement and test a new API endpoint",
+      manual: { agentId: agent.id },
+    });
+    expect(synthesizedRoute.primary).toMatchObject({
+      model: "configured-only-model",
+      providerConnectionId: activeConnection.id,
+    });
+    expect(
+      synthesizedRoute.warnings.some((warning) =>
+        warning.includes("provider discovery is unavailable"),
+      ),
+    ).toBe(true);
   });
 
   it("keeps the harness spec snapshot stable after agent configuration changes", async () => {

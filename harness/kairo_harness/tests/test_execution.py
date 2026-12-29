@@ -86,6 +86,8 @@ def test_tool_call_is_observed_then_execution_continues() -> None:
     assert provider.requests[0].tools == [tool]
     assert EventType.TOOL_STARTED in event_types(sink)
     assert EventType.TOOL_COMPLETED in event_types(sink)
+    started = next(event for event in sink.events if event.type == EventType.TOOL_STARTED)
+    assert started.payload["arguments"] == {"value": "hello"}
     assert "s3cr3t" not in str(sink.events)
     assert any(message.tool_call_id == "call-1" for message in runner.context.messages)
 
@@ -321,7 +323,7 @@ def test_provider_fallback_switches_model_after_retryable_error() -> None:
             provider,
             ScriptedToolExecutor(),
             sink,
-            provider_resolver=lambda _: provider,
+            provider_resolver=lambda _, __: provider,
         ).run()
     )
 
@@ -357,6 +359,10 @@ def test_read_command_rejects_forged_and_malformed_commands(tmp_path) -> None:
         {**base, "requestedAt": 123},
         {**base, "reason": {"nested": "object"}},
         {**base, "type": "execution.cancel"},
+        {**base, "extra": "forged"},
+        {**base, "commandId": "bad command id"},
+        {**base, "requestedAt": "2099-01-02T00:00:00Z"},
+        {**base, "requestedAt": "2026-01-02T00:00:00"},
     ]
     commands.write_text(
         "\n".join(json.dumps(entry) for entry in forged) + "\n" + json.dumps(base) + "\n",
@@ -373,6 +379,44 @@ def test_read_command_rejects_forged_and_malformed_commands(tmp_path) -> None:
     assert runner._read_command() == base
     assert runner._read_command() is None
     assert sink.events == []
+
+
+def test_read_command_rejects_stale_and_oversized_command_files(tmp_path) -> None:
+    config = make_config()
+    config.job_id = uuid4()
+    sink = InMemoryEventSink()
+    commands = tmp_path / "commands.jsonl"
+    base = {
+        "schemaVersion": "1.0.0",
+        "commandId": "cmd-valid",
+        "type": "generation.interrupt",
+        "jobId": str(config.job_id),
+        "executionId": str(config.execution_id),
+        "requestedAt": "2026-01-02T00:00:00Z",
+        "reason": "esc",
+    }
+    runner = ExecutionRunner(
+        config,
+        MockProvider([response("done")]),
+        ScriptedToolExecutor(),
+        sink,
+        commands_file=str(commands),
+    )
+
+    commands.write_text(
+        json.dumps({**base, "commandId": "cmd-newer", "requestedAt": "2026-01-02T00:01:00Z"})
+        + "\n"
+        + json.dumps(base)
+        + "\n",
+        encoding="utf-8",
+    )
+    assert runner._read_command()["commandId"] == "cmd-newer"
+    assert runner._read_command() is None
+
+    runner._seen_command_ids.clear()
+    runner._last_command_at = None
+    commands.write_text("x" * 70_000, encoding="utf-8")
+    assert runner._read_command() is None
 
 
 def test_generation_interrupt_preserves_state_and_resumes(tmp_path) -> None:

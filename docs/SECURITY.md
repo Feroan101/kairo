@@ -203,6 +203,9 @@ Execution containers must:
 - Host filesystem access must be restricted.
 - Sensitive platform configuration must remain outside execution workspaces.
 - Workspace mounts must use explicit access modes.
+- Harness control, harness output, and execution-broker IPC directories must be separate mounts outside `/workspace` (`.control` read-only at `/kairo-control`, `.control-out` read-write at `/kairo-output`, `.ipc` read-write at `/kairo-ipc`), owned by the harness user with `0o700` directories and `0o600` files.
+- `/workspace` is group-writable (`0o2770`) so both the harness user (`H`) and the brokered tool user (`T`) can work in it. `/workspace` is shared between `H` and `T` and must never be treated as a trust boundary.
+- Brokered untrusted commands must run under a distinct non-root uid (`KAIRO_TOOL_USER` ≠ `KAIRO_CONTAINER_USER`). Same-UID separation is not isolation.
 - Temporary files must be isolated between executions.
 - Persistent workspace changes must be committed to durable storage through controlled mechanisms.
 
@@ -241,6 +244,10 @@ Workers control container creation and execution and are therefore trusted infra
 - Runtime interfaces must validate execution configuration.
 - Workers must isolate execution data and credentials between workloads.
 - A worker must not accept arbitrary privileged runtime configuration from an agent.
+- Untrusted commands that need OS execution must run out-of-process through the worker-owned execution broker on `/kairo-ipc/exec.sock` under the non-root tool user `T`, confined to `/workspace` with bounded timeouts and bounded output.
+- Because the broker socket and `H` files are owned by `H` (`0o600` in `H`-owned `0o700` directories) and `T` has a different uid, processes running as `T` must not be able to read or modify harness input, commands, events, or results, connect to the broker socket, read `H`'s `/proc/<pid>/environ`/`mem`/`fd`, or signal `H` or PID 1.
+- Worker reads and writes of harness channel files must use `O_NOFOLLOW` and reject symlinks and group/world-accessible modes. Schema and assignment-identity checks on events and results are defense in depth only, not authentication: any code running as `H` can produce them.
+- In-process Python tool handlers run inside the harness process (`H`) and remain within the harness trust domain; they can read `H` environment variables and write `H` output files. Only commands executed out-of-process via the broker receive the `T` separation, and `T` still shares the container kernel, user namespace, network policy, and `/workspace` with `H`.
 
 ## 7. Credential and Secret Management
 
@@ -263,6 +270,7 @@ Credentials are high-value assets and must never be treated as ordinary agent co
 - The control plane must not expose raw provider credentials to arbitrary agent workloads.
 - Credentials must not be injected into execution containers by default.
 - A worker may opt in to container credential injection explicitly. The control plane must advertise and honor that capability, deliver credentials only over the authenticated worker channel, inject them only as temporary environment variables, and never persist or log them.
+- Brokered `exec` processes must start with an explicit environment that blanks every inherited container environment variable and sets only allowlisted non-secret keys (`PATH`, `HOME`, `LANG`, `LC_ALL`, `PYTHONUNBUFFERED`), so provider credentials and internal socket paths present in the harness environment are never inherited by `T` processes.
 - Tool integrations must use controlled credential access mechanisms.
 - Execution-specific credentials must be short-lived or narrowly scoped where supported.
 - Credentials must be removed when their authorized operation or execution ends.
@@ -487,7 +495,9 @@ Kairo defines the following trust boundaries:
 | User and organization clients | Untrusted input | Authenticate and authorize every request |
 | Control plane | Trusted platform component | Enforce identity, permissions, and orchestration policy |
 | Worker | Trusted infrastructure | Enforce execution isolation and runtime controls |
-| Native harness | Controlled execution component | Enforce agent and tool policies |
+| Native harness (`H`) | Controlled execution component | Enforce agent and tool policies; own harness channels |
+| Tool execution broker | Trusted worker component | Validate requests, confine cwd/timeout, scrub env, execute as `T` |
+| Brokered tool process (`T`) | Untrusted workload within container | Remain isolated from `H` channels, secrets, and broker socket |
 | Execution container | Untrusted workload | Remain isolated and resource-limited |
 | Model provider | External dependency | Validate responses and protect credentials |
 | Ollama endpoint | Configured external or local dependency | Restrict endpoint access and validate responses |
@@ -514,6 +524,7 @@ A deployment must not be considered production-ready unless it satisfies these m
 12. Durable state and backups are protected.
 13. Critical security boundaries have automated tests.
 14. Security failures cannot silently bypass policy or isolation.
+15. Out-of-process tool commands run as a distinct non-root uid separate from the harness uid, without harness channel write access or inherited credentials, and broker or local execution failures never fall back to unsandboxed execution.
 
 ## 20. Security Governance
 

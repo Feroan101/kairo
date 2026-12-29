@@ -46,3 +46,36 @@ def test_emitted_events_are_contract_valid_and_correlated() -> None:
     assert event.causationId == first_id
     assert event.payload["api_key"] == "[REDACTED]"
     assert "secret task" not in str(event.payload)
+    assert event.payload["executionId"] == str(execution_id)
+    assert event.payload["jobId"] is None
+    assert event.payload["organizationId"] is None
+    assert event.payload["attempt"] == 0
+
+
+def test_emitted_events_carry_authoritative_identity() -> None:
+    execution_id = uuid4()
+    job_id = uuid4()
+    organization_id = uuid4()
+    sink = InMemoryEventSink()
+    emitter = EventEmitter(
+        execution_id=execution_id,
+        correlation_id=execution_id,
+        sink=sink,
+        job_id=job_id,
+        organization_id=organization_id,
+        attempt=3,
+    )
+
+    asyncio.run(
+        emitter.emit(
+            EventType.EXECUTION_STARTED,
+            {"jobId": "forged", "executionId": "forged", "organizationId": "forged", "attempt": 99},
+        )
+    )
+
+    assert sink.events[0].payload == {
+        "jobId": str(job_id),
+        "executionId": str(execution_id),
+        "organizationId": str(organization_id),
+        "attempt": 3,
+    }

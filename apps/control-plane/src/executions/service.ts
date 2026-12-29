@@ -8,7 +8,7 @@ import type {
 import { EXECUTION_PLAN_SCHEMA_VERSION } from "@kairo/contracts";
 import { Value } from "@sinclair/typebox/value";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { validateAgentConfiguration } from "../agents/configuration.ts";
+import { DEFAULT_EXECUTION_POLICY, validateAgentConfiguration } from "../agents/configuration.ts";
 import { getAgent } from "../agents/service.ts";
 import type { AgentConfiguration } from "../db/agent-configuration.ts";
 import type { Database } from "../db/client.ts";
@@ -31,14 +31,19 @@ import {
   type ExecutionStatus,
   isTerminalExecutionStatus,
 } from "./lifecycle.ts";
-import { type RouteTaskResult, resolveTaskRoute } from "./routing.ts";
+import {
+  type RouteTaskResult,
+  resolveTaskRoute,
+  STARTER_AGENT_DESCRIPTION,
+  STARTER_AGENT_MODEL,
+  type TaskAnalysis,
+} from "./routing.ts";
 
 type ExecutionRow = typeof executions.$inferSelect;
 
 const UUID_PATTERN =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const FAILURE_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
-const STARTER_AGENT_DESCRIPTION = "Automatically created by Kairo for task-only executions.";
 
 export interface ExecutionSummary {
   id: string;
@@ -100,6 +105,28 @@ function toModelSelection(
     providerConnectionId: candidate.providerConnectionId,
     score: candidate.score,
     reason: candidate.reason,
+  };
+}
+
+const STARTER_AGENT_INSTRUCTIONS =
+  "You are an autonomous Kairo agent. Complete the requested task carefully and report what you did.";
+
+const STARTER_AGENT_CONFIGURATION = validateAgentConfiguration({
+  modelProvider: "openai",
+  model: STARTER_AGENT_MODEL,
+  harnessVersion: "0.1.0",
+  systemInstructions: STARTER_AGENT_INSTRUCTIONS,
+  modelSettings: { streamResponses: false, timeoutSeconds: 30 },
+  executionPolicy: DEFAULT_EXECUTION_POLICY,
+});
+
+function taskExecutionPolicy(analysis: TaskAnalysis): AgentConfiguration["executionPolicy"] {
+  const complexity = analysis.complexity;
+  return {
+    maxIterations: complexity === "complex" ? 12 : 8,
+    maxModelRequests: complexity === "complex" ? 12 : 8,
+    maxToolCalls: analysis.requiresTools ? 6 : 0,
+    timeoutSeconds: complexity === "complex" ? 300 : 180,
   };
 }
 
@@ -212,6 +239,8 @@ export async function createExecution(
     throw new HttpError(409, "AGENT_NOT_ACTIVE", "Agent is not active");
   }
 
+  const usesStarterAgent =
+    !resolvedAgent || resolvedAgent.description === STARTER_AGENT_DESCRIPTION;
   const row = await database.db.transaction(async (tx) => {
     let agentId = resolvedAgent?.id;
     let agentConfiguration = resolvedAgent?.configuration;
@@ -232,24 +261,6 @@ export async function createExecution(
         .limit(1);
       let starter = existing;
       if (!starter) {
-        const complexity = route.analysis.complexity;
-        const starterConfiguration = validateAgentConfiguration({
-          modelProvider: primary.provider,
-          model: primary.model,
-          harnessVersion: "0.1.0",
-          providerConnectionId: primary.providerConnectionId ?? undefined,
-          systemInstructions: `You are Kairo's ${route.taskKind} execution agent. Complete the user's task carefully and report what you did.`,
-          modelSettings: {
-            streamResponses: primary.capabilities.streaming,
-            timeoutSeconds: 30,
-          },
-          executionPolicy: {
-            maxIterations: complexity === "complex" ? 12 : 8,
-            maxModelRequests: complexity === "complex" ? 12 : 8,
-            maxToolCalls: route.analysis.requiresTools ? 6 : 0,
-            timeoutSeconds: complexity === "complex" ? 300 : 180,
-          },
-        });
         const [created] = await tx
           .insert(agents)
           .values({
@@ -258,7 +269,7 @@ export async function createExecution(
             name: "Kairo Starter Agent",
             description: STARTER_AGENT_DESCRIPTION,
             status: "active",
-            configuration: starterConfiguration,
+            configuration: STARTER_AGENT_CONFIGURATION,
           })
           .returning();
         if (!created) {
@@ -284,10 +295,16 @@ export async function createExecution(
       providerConnectionId: primary.providerConnectionId ?? undefined,
       modelSettings: {
         ...agentConfiguration.modelSettings,
-        ...(agentConfiguration.modelSettings?.streamResponses === false
-          ? {}
-          : { streamResponses: primary.capabilities.streaming }),
+        ...(usesStarterAgent || agentConfiguration.modelSettings?.streamResponses !== false
+          ? { streamResponses: primary.capabilities.streaming }
+          : {}),
       },
+      ...(usesStarterAgent
+        ? {
+            systemInstructions: STARTER_AGENT_INSTRUCTIONS,
+            executionPolicy: taskExecutionPolicy(route.analysis),
+          }
+        : {}),
     };
     const executionPlan = buildExecutionPlan(route, primary, agentId);
     const harnessSpec = normalizeHarnessExecution(configuration, executionPlan);
@@ -606,6 +623,13 @@ export async function requestGenerationInterrupt(
   if (isTerminalExecutionStatus(execution.status)) {
     throw finishedError();
   }
+  if (execution.cancellationRequestedAt || execution.status === "cancelling") {
+    throw new HttpError(
+      409,
+      "EXECUTION_CANCELLING",
+      "Execution cancellation is already in progress",
+    );
+  }
 
   let reason: string | null = null;
   if (input.reason !== undefined) {
@@ -618,12 +642,38 @@ export async function requestGenerationInterrupt(
     }
   }
 
+  if (execution.status === "waiting_for_user") {
+    return execution;
+  }
+
   const interrupt = await requestJobGenerationInterrupt(database, {
     organizationId: input.organizationId,
     executionId: input.executionId,
     reason: reason ?? undefined,
   });
-  if (interrupt?.changed) {
+  if (!interrupt?.notifyWorker) {
+    const latest = await getExecution(database, input.organizationId, input.executionId);
+    if (!latest || isTerminalExecutionStatus(latest.status)) {
+      throw finishedError();
+    }
+    if (
+      interrupt?.job.cancellationRequestedAt ||
+      latest.cancellationRequestedAt ||
+      latest.status === "cancelling"
+    ) {
+      throw new HttpError(
+        409,
+        "EXECUTION_CANCELLING",
+        "Execution cancellation is already in progress",
+      );
+    }
+    throw new HttpError(
+      409,
+      "EXECUTION_NOT_LEASED",
+      "Execution does not have an active job lease to interrupt",
+    );
+  }
+  if (interrupt.changed) {
     await recordAuditEvent(database, {
       action: "execution.generation_interrupt_requested",
       actorUserId: input.actorUserId,

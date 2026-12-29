@@ -23,6 +23,7 @@ export interface WorkerConfig {
   containerCommand: readonly string[];
   containerEnvironment: Readonly<Record<string, string>>;
   containerUser: ContainerUser;
+  toolUser: ContainerUser;
   workspaceRoot: string;
   cpuCores: number;
   memoryBytes: number;
@@ -240,6 +241,44 @@ function defaultContainerUser(env: NodeJS.ProcessEnv): ContainerUser {
   return { uid: 10_001, gid: 10_001 };
 }
 
+function defaultToolUser(env: NodeJS.ProcessEnv, containerUser: ContainerUser): ContainerUser {
+  const configured = readOptionalString(env, "KAIRO_TOOL_USER");
+  const fallbackUid = containerUser.uid === 10_001 ? 10_002 : 10_001;
+  let uid = fallbackUid;
+  if (configured) {
+    if (!/^[1-9]\d{0,9}$/.test(configured)) {
+      fail("KAIRO_TOOL_USER", "expected a positive numeric non-root uid");
+    }
+    uid = Number(configured);
+    if (!Number.isSafeInteger(uid) || uid > 2_147_483_647) {
+      fail("KAIRO_TOOL_USER", "uid is out of range");
+    }
+  }
+  if (uid === 0) {
+    fail("KAIRO_TOOL_USER", "tool processes must not run as root");
+  }
+  if (uid === containerUser.uid) {
+    fail(
+      "KAIRO_TOOL_USER",
+      "must differ from KAIRO_CONTAINER_USER; same-UID isolation is not isolation",
+    );
+  }
+  return { uid, gid: containerUser.gid };
+}
+
+function assertContainerIdentity(containerUser: ContainerUser): void {
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid !== undefined && uid !== 0) {
+    if (containerUser.uid !== uid || (gid !== undefined && containerUser.gid !== gid)) {
+      fail(
+        "KAIRO_CONTAINER_USER",
+        "a non-root worker must use its own uid and primary gid as KAIRO_CONTAINER_USER so owner-only harness channels are readable",
+      );
+    }
+  }
+}
+
 function parseDockerHost(value: string | undefined): DockerConnection | undefined {
   if (!value) {
     return undefined;
@@ -322,6 +361,9 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     throw new Error("Invalid KAIRO_RUNTIME_IMAGE: image is not in KAIRO_ALLOWED_RUNTIME_IMAGES");
   }
   const containerEnvironment = parseEnvironment(env, "KAIRO_CONTAINER_ENV");
+  const containerUser = defaultContainerUser(env);
+  assertContainerIdentity(containerUser);
+  const toolUser = defaultToolUser(env, containerUser);
 
   const logLevel = readString(env, "KAIRO_LOG_LEVEL", "info");
   if (!LOG_LEVELS.has(logLevel)) {
@@ -350,7 +392,8 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
       "kairo_harness",
     ],
     containerEnvironment,
-    containerUser: defaultContainerUser(env),
+    containerUser,
+    toolUser,
     workspaceRoot,
     cpuCores: readNumber(env, "KAIRO_CONTAINER_CPU_CORES", 1, 0.1, 64),
     memoryBytes: readInteger(

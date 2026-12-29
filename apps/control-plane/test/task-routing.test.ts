@@ -47,6 +47,27 @@ describe("task routing analysis", () => {
     );
   });
 
+  it("records structured incompatibilities without warning-string heuristics", () => {
+    const analysis = analyzeTask("Research and compare three providers, return structured JSON");
+    const base = {
+      provider: "provider-a",
+      model: "model-a",
+      displayName: "Model A",
+      providerConnectionId: "11111111-1111-4111-8111-111111111111",
+      capabilities: { streaming: true, toolCalls: true, structuredOutput: false },
+    };
+    const candidate = scoreModelCandidate(base, analysis, "active", "valid");
+    expect(candidate.incompatibilities).toEqual([
+      "Model does not advertise structured output support.",
+    ]);
+    expect(candidate.warnings).toEqual(candidate.incompatibilities);
+    expect(scoreModelCandidate(base, analysis, "disabled", "invalid").incompatibilities).toEqual([
+      "Provider connection is disabled.",
+      "Provider connection validation failed.",
+      "Model does not advertise structured output support.",
+    ]);
+  });
+
   it("penalizes invalid provider connections", () => {
     const analysis = analyzeTask("Write a short summary");
     const base = {

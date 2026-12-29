@@ -495,6 +495,7 @@ The runtime interface owns:
 - Workspace mounting.
 - Environment configuration.
 - Network policy application.
+- Out-of-process command execution (`exec`) under a specified non-root user with an explicit environment and timeout.
 - Execution monitoring.
 - Container termination.
 - Cleanup.
@@ -519,6 +520,22 @@ Containers use:
 Privileged containers are not used for normal agent execution.
 
 Workers are trusted infrastructure because they control the container runtime. A compromised worker is treated as a security incident affecting the workloads assigned to it.
+
+#### Harness process and tool process separation
+
+Each execution container runs two distinct non-root users: the harness user `H` (`KAIRO_CONTAINER_USER`, which runs the Python harness) and the tool user `T` (`KAIRO_TOOL_USER`, a different uid used for brokered commands). Their uids must differ because same-UID access is not an OS security boundary.
+
+The harness uses three bind-mounted channels outside `/workspace`:
+
+- `<workspace>.control` mounted read-only at `/kairo-control` (`0o700` directory, `0o600` `execution.json` and `commands.jsonl` owned by `H`). The worker writes `execution.json` and appends versioned commands on the host side; the harness only reads them.
+- `<workspace>.control-out` mounted read-write at `/kairo-output` (`0o700` directory, `0o600` `events.jsonl` and `result.json` owned by `H`). The harness appends JSONL events and writes `result.json` atomically (`mkstemp` + fsync + `os.replace`, mode `0o600`); the worker only reads them and never derives events or results from stdout.
+- `<workspace>.ipc` mounted read-write at `/kairo-ipc` (`0o700` directory owned by `H`). The worker runs `ToolExecutionBroker` on `exec.sock` (mode `0o600`, owned by `H`, exposed to the harness through `KAIRO_EXEC_SOCKET`), which is readable/connectable only by `H`.
+
+Broker requests (`schemaVersion: "1.0.0"`, `requestId`, `argv`, optional `cwd` resolved and confined to `/workspace`, optional `timeoutSeconds` 1–600) are validated and executed through the runtime `exec` API as `T` with a `timeout` wrapper. `exec` environment construction blanks all inherited container environment variables (`Config.Env` set to `""`) and applies only an allowlist (`PATH`, `HOME`, `LANG`, `LC_ALL`, `PYTHONUNBUFFERED`), keeping provider credentials and internal socket paths out of `T` processes. Errors are returned as structured codes (`EXEC_FAILED`, `BROKER_BUSY`, `BROKER_STOPPING`, `CONTAINER_NOT_READY`, `INVALID_REQUEST`) without environment disclosure.
+
+On the Python side, `sandboxed_command_tool` (`run_command`, requiring `command.execute`) and `SandboxedCommandRunner` in `harness/kairo_harness/src/kairo_harness/sandbox.py` call this socket and raise `SandboxExecError` on broker/protocol/socket failures rather than falling back to local subprocess execution.
+
+`/workspace` is `0o2770` with shared group `gid` so both `H` and `T` can access it, and is not a security boundary between them. In-process Python tool handlers still execute inside `H`; only brokered commands run under `T`. Event/result identity (`jobId`, `executionId`, `organizationId`, `attempt`) and schema checks are defense-in-depth filters — provenance against `T` comes from OS file ownership and mount modes, not payload fields.
 
 ## 11. Workspace and Repository Architecture
 
@@ -743,6 +760,8 @@ Examples include:
 
 Events contain identifiers, timestamps, event types, execution context, and relevant structured metadata.
 
+Harness events originate only from `<workspace>.control-out/events.jsonl` (never from container stdout or log prefixes) and are forwarded to the control plane with offset/ack tracking and original event IDs for replay. Generation-interrupt commands flow from the control plane to the worker over the authenticated WebSocket and are appended by the worker to `<workspace>.control/commands.jsonl`; `generation.interrupted` events reported by the harness move the execution to `waiting_for_user` and clear the durable interrupt-request marker, while `generation.resumed` moves it back to `running`.
+
 ### 14.2 User-facing observability
 
 Users can inspect:
@@ -863,6 +882,8 @@ Workspace mounts, credentials, environment variables, and network access are sco
 
 The runtime does not expose the host container daemon or unrestricted host filesystem to agents.
 
+Within the container, the harness uid (`H`) and brokered tool uid (`T`) are distinct non-root users. Control and IPC mounts and output directories are mode `0o700`/`0o600` owned by `H` (with `/kairo-control` read-only), preventing `T` from forging events/results or issuing broker requests while allowing both users to share `/workspace`.
+
 ### 16.4 Secrets
 
 Model provider credentials, GitHub credentials, and other secrets are stored through controlled secret-management mechanisms.
@@ -870,6 +891,8 @@ Model provider credentials, GitHub credentials, and other secrets are stored thr
 Secrets are not written into workspace files, ordinary logs, or shared agent memory.
 
 Executions receive only the credentials and operations required for their assigned tasks.
+
+Provider credentials injected into the harness environment for model calls are explicitly blanked from brokered `exec` environments, which receive only an allowlist of non-secret variables.
 
 ### 16.5 Communication security
 
@@ -1028,6 +1051,13 @@ A typical execution follows this sequence:
 15. Durable results remain available according to their retention policies.
 
 For multi-agent workflows, delegation and communication occur through the coordination layer during execution. The control plane maintains the overall workflow state.
+
+### Generation interrupt and cancellation semantics
+
+Generation interrupts (stopping only the current model/tool response so the agent can be redirected) and task cancellation (stopping the execution) have distinct preconditions enforced under database row locks:
+
+- **Generation interrupt** (`POST .../executions/:id/interrupt`) requires an active non-terminal execution that is not cancelling (`cancellationRequestedAt` set or `status = cancelling` returns `409 EXECUTION_CANCELLING`) and has an active leased job (`claimed`, `accepted`, or `running` with a lease). Unleased/queued executions return `409 EXECUTION_NOT_LEASED` and never set `generationInterruptRequestedAt`; terminal executions return `409 EXECUTION_FINISHED`. Executions already in `waiting_for_user` return `200` unchanged without re-sending an interrupt command, and repeated interrupts on an active execution keep the original `generationInterruptRequestedAt` timestamp (idempotent).
+- **Cancellation** (`POST .../executions/:id/cancel`) returns `409 EXECUTION_FINISHED` on terminal executions and is otherwise idempotent. Queued (unstarted) executions transition directly to `cancelled`; active executions transition to `cancelling` with `cancellationRequestedAt` recorded and are cancelled by the worker/container lifecycle. Cancellation pre-empts generation interrupts: interrupts arriving during cancellation return `409 EXECUTION_CANCELLING`.
 
 ## 21. Failure and Availability Model
 

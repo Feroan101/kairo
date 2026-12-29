@@ -5,9 +5,13 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+from uuid import UUID
+
+from pydantic import TypeAdapter, ValidationError
 
 from kairo_harness.checkpoint import (
     CheckpointBoundary,
@@ -18,6 +22,7 @@ from kairo_harness.checkpoint import (
 )
 from kairo_harness.config import ExecutionConfig
 from kairo_harness.context import ContextBuilder, DefaultContextBuilder, ExecutionContext
+from kairo_harness.contracts import HarnessCommandModel
 from kairo_harness.domain import (
     FinalDecision,
     FinishReason,
@@ -53,6 +58,10 @@ from kairo_harness.tools import (
     ToolRegistrySnapshot,
 )
 
+COMMAND_ADAPTER = TypeAdapter(HarnessCommandModel)
+MAX_COMMANDS_BYTES = 65_536
+MAX_COMMANDS_LINES = 200
+
 
 class GenerationInterruptedException(Exception):
     pass
@@ -69,7 +78,7 @@ class ExecutionRunner:
         tool_registry: ToolRegistrySnapshot | None = None,
         context_builder: ContextBuilder | None = None,
         commands_file: str | None = None,
-        provider_resolver: Callable[[str], ModelProvider] | None = None,
+        provider_resolver: Callable[[str, UUID | None], ModelProvider] | None = None,
     ) -> None:
         if provider.name != config.model.provider:
             raise ConfigError(
@@ -85,6 +94,9 @@ class ExecutionRunner:
             execution_id=config.execution_id,
             correlation_id=config.correlation_id or config.execution_id,
             sink=self.sink,
+            job_id=config.job_id,
+            organization_id=config.organization_id,
+            attempt=config.attempt,
         )
         registry_snapshot = tool_registry or (
             tool_executor.snapshot if isinstance(tool_executor, RegistryToolExecutor) else None
@@ -112,6 +124,7 @@ class ExecutionRunner:
         self._generation_interrupt: dict[str, object] | None = None
         self._commands_file = commands_file
         self._seen_command_ids: set[str] = set()
+        self._last_command_at: datetime | None = None
         self._provider_resolver = provider_resolver
         self._attempted_models: list[dict[str, str]] = []
 
@@ -647,48 +660,53 @@ class ExecutionRunner:
         if not self._commands_file:
             return None
         path = Path(self._commands_file)
-        if not path.exists():
-            return None
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except Exception:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
             return None
+        if len(raw.encode("utf-8")) > MAX_COMMANDS_BYTES:
+            return None
+        lines = raw.splitlines()
+        if len(lines) > MAX_COMMANDS_LINES:
+            return None
+        now = datetime.now(UTC)
         for line in lines:
             line = line.strip()
             if not line:
                 continue
             try:
                 payload = json.loads(line)
-            except Exception:
+            except ValueError:
                 continue
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or not isinstance(payload.get("requestedAt"), str):
                 continue
-            if payload.get("schemaVersion") != "1.0.0":
+            try:
+                command = COMMAND_ADAPTER.validate_python(payload)
+            except ValidationError:
                 continue
-            command_id = payload.get("commandId")
-            command_type = payload.get("type")
-            if not isinstance(command_id, str) or not command_id:
+            if command.commandId in self._seen_command_ids:
                 continue
-            if command_id in self._seen_command_ids:
+            if command.executionId != self.config.execution_id:
                 continue
-            if command_type not in {"generation.interrupt", "generation.resume"}:
+            if self.config.job_id is not None and command.jobId != self.config.job_id:
                 continue
-            if payload.get("executionId") != str(self.config.execution_id):
+            if command.requestedAt > now + timedelta(minutes=5):
                 continue
-            job_id = payload.get("jobId")
-            if not isinstance(job_id, str):
+            if self._last_command_at is not None and command.requestedAt < self._last_command_at:
                 continue
-            if self.config.job_id is not None and job_id != str(self.config.job_id):
-                continue
-            requested_at = payload.get("requestedAt")
-            if not isinstance(requested_at, str) or not requested_at:
-                continue
-            if command_type == "generation.interrupt":
-                reason = payload.get("reason")
-                if reason is not None and not isinstance(reason, str):
-                    continue
-            self._seen_command_ids.add(command_id)
-            return payload
+            self._seen_command_ids.add(command.commandId)
+            self._last_command_at = command.requestedAt
+            normalized: dict[str, object] = {
+                "schemaVersion": command.schemaVersion,
+                "commandId": command.commandId,
+                "type": command.type,
+                "jobId": str(command.jobId),
+                "executionId": str(command.executionId),
+                "requestedAt": payload["requestedAt"],
+            }
+            if command.type == "generation.interrupt":
+                normalized["reason"] = command.reason
+            return normalized
         return None
 
     def _read_generation_interrupt(self) -> dict[str, object] | None:
@@ -764,6 +782,7 @@ class ExecutionRunner:
                 "executionId": str(self.config.execution_id),
                 "toolCallId": call.id,
                 "toolName": spec.name,
+                "arguments": call.arguments,
             },
             causation_id=causation_id,
         )
@@ -978,7 +997,11 @@ class ExecutionRunner:
         request_id: str,
         request_event_id: str | None,
     ) -> bool:
-        current = {"provider": self.config.model.provider, "model": self.config.model.model}
+        current = {
+            "provider": self.config.model.provider,
+            "model": self.config.model.model,
+            "providerConnectionId": self.config.model.provider_connection_id,
+        }
         if not self._attempted_models:
             self._attempted_models.append(current)
         elif self._attempted_models[-1] != current:
@@ -988,11 +1011,17 @@ class ExecutionRunner:
         if not self._is_fallback_eligible(error):
             return False
         for candidate in self.config.fallback_models:
-            key = {"provider": candidate.provider, "model": candidate.model}
+            key = {
+                "provider": candidate.provider,
+                "model": candidate.model,
+                "providerConnectionId": candidate.provider_connection_id,
+            }
             if key in self._attempted_models:
                 continue
             try:
-                provider = self._provider_resolver(candidate.provider)
+                provider = self._provider_resolver(
+                    candidate.provider, candidate.provider_connection_id
+                )
                 provider.require_capabilities(
                     candidate.model,
                     streaming=candidate.stream_responses,

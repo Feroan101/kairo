@@ -124,6 +124,7 @@ export interface TaskRouteCandidate {
   };
   score: number;
   reason: string;
+  incompatibilities: string[];
   warnings: string[];
 }
 

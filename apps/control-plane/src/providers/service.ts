@@ -726,6 +726,7 @@ export async function resolveExecutionProvider(
 
   return {
     provider: row.type,
+    providerConnectionId: row.id,
     ...(row.baseUrl ? { baseUrl: row.baseUrl } : {}),
     ...(requiresCredential(row.type) ? { apiKey: requestedCredential(row, runtime) } : {}),
   };

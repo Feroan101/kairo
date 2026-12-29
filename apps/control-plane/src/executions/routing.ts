@@ -34,6 +34,7 @@ export interface ModelCandidate {
   capabilities: ModelCapabilities;
   score: number;
   reason: string;
+  incompatibilities: string[];
   warnings: string[];
 }
 
@@ -92,6 +93,9 @@ const AGENT_SIGNALS: Record<ExecutionTaskKind, readonly string[]> = {
   general: ["general", "assistant"],
 };
 
+export const STARTER_AGENT_DESCRIPTION = "Automatically created by Kairo for task-only executions.";
+export const STARTER_AGENT_MODEL = "kairo-managed";
+
 export function analyzeTask(task: string): TaskAnalysis {
   const normalized = task.trim().toLowerCase();
   const words = normalized.split(/\s+/).filter(Boolean);
@@ -141,28 +145,28 @@ export function analyzeTask(task: string): TaskAnalysis {
 }
 
 export function scoreModelCandidate(
-  candidate: Omit<ModelCandidate, "score" | "reason" | "warnings">,
+  candidate: Omit<ModelCandidate, "score" | "reason" | "incompatibilities" | "warnings">,
   analysis: TaskAnalysis,
   connectionStatus: "active" | "disabled",
   validationStatus: "unknown" | "valid" | "invalid",
 ): ModelCandidate {
-  const warnings: string[] = [];
-  let score = 0;
+  const incompatibilities: string[] = [];
   const reasons: string[] = [];
+  let score = 0;
 
   if (connectionStatus === "active") {
     score += 6;
     reasons.push("active provider connection");
   } else {
     score -= 20;
-    warnings.push("Provider connection is disabled.");
+    incompatibilities.push("Provider connection is disabled.");
   }
   if (validationStatus === "valid") {
     score += 5;
     reasons.push("validated provider connection");
   } else if (validationStatus === "invalid") {
     score -= 10;
-    warnings.push("Provider connection validation failed.");
+    incompatibilities.push("Provider connection validation failed.");
   }
 
   const capabilities = candidate.capabilities;
@@ -172,7 +176,7 @@ export function scoreModelCandidate(
       reasons.push("supports tool calls");
     } else {
       score -= 25;
-      warnings.push("Model does not support tool calls required by this task.");
+      incompatibilities.push("Model does not support tool calls required by this task.");
     }
   }
   if (analysis.requiredCapabilities.includes("streaming")) {
@@ -181,7 +185,7 @@ export function scoreModelCandidate(
       reasons.push("supports streaming");
     } else {
       score -= 8;
-      warnings.push("Model does not support streaming for this task.");
+      incompatibilities.push("Model does not support streaming for this task.");
     }
   }
   if (analysis.requiredCapabilities.includes("structured_output")) {
@@ -190,7 +194,7 @@ export function scoreModelCandidate(
       reasons.push("supports structured output");
     } else {
       score -= 4;
-      warnings.push("Model does not advertise structured output support.");
+      incompatibilities.push("Model does not advertise structured output support.");
     }
   }
   if (analysis.complexity === "complex" && capabilities.toolCalls) {
@@ -201,7 +205,8 @@ export function scoreModelCandidate(
     ...candidate,
     score,
     reason: reasons.length ? reasons.join(", ") : "available model",
-    warnings,
+    incompatibilities,
+    warnings: [...incompatibilities],
   };
 }
 
@@ -253,8 +258,11 @@ export async function resolveTaskRoute(
       throw new HttpError(404, "NOT_FOUND", "Selected agent not found");
     }
   } else {
+    const selectableAgents = activeAgents.filter(
+      (candidate) => candidate.description !== STARTER_AGENT_DESCRIPTION,
+    );
     agent =
-      [...activeAgents].sort(
+      [...selectableAgents].sort(
         (left, right) =>
           scoreAgent(right.name, right.description, analysis.kind) -
             scoreAgent(left.name, left.description, analysis.kind) ||
@@ -298,13 +306,14 @@ export async function resolveTaskRoute(
   const manualModel = input.manual?.model?.trim() || null;
   const manualConnectionId = input.manual?.providerConnectionId?.trim() || null;
 
-  let ranked = candidates
+  const availableRanked = candidates
     .filter((candidate) => candidate.providerConnectionId !== null)
     .sort((left, right) => right.score - left.score || left.model.localeCompare(right.model));
+  let ranked = availableRanked.filter((candidate) => candidate.incompatibilities.length === 0);
 
   const manualSelection = Boolean(manualConnectionId || manualProvider || manualModel);
   if (manualSelection) {
-    const manualCandidates = ranked.filter((candidate) => {
+    const manualCandidates = availableRanked.filter((candidate) => {
       if (manualConnectionId && candidate.providerConnectionId !== manualConnectionId) {
         return false;
       }
@@ -333,57 +342,120 @@ export async function resolveTaskRoute(
         warnings: [reason, ...warnings],
       };
     }
-    ranked = manualCandidates;
+    const compatibleManual = manualCandidates.filter(
+      (candidate) => candidate.incompatibilities.length === 0,
+    );
+    if (compatibleManual.length === 0) {
+      const details = manualCandidates
+        .flatMap((candidate) => candidate.incompatibilities)
+        .filter((detail, index, all) => all.indexOf(detail) === index);
+      const reason = details.length
+        ? `Manual model selection is not available: ${details.join(" ")}`
+        : "Manual model selection is not available in the provider registry.";
+      return {
+        mode: "manual",
+        taskKind: analysis.kind,
+        analysis,
+        agent: agent ? { id: agent.id, name: agent.name, status: agent.status } : null,
+        provider: manualProvider,
+        model: manualModel,
+        providerConnectionId: manualConnectionId,
+        primary: null,
+        fallbacks: [],
+        reason,
+        compatible: false,
+        warnings: [reason, ...warnings],
+      };
+    }
+    ranked = compatibleManual;
   } else if (agent) {
     const configured = agent.configuration ?? {};
     const configuredProvider = configured.modelProvider ?? null;
     const configuredModel = configured.model ?? null;
     const configuredConnectionId = configured.providerConnectionId ?? null;
-    const matching = ranked.filter(
-      (candidate) =>
-        (!configuredProvider || candidate.provider === configuredProvider) &&
-        (!configuredModel || candidate.model === configuredModel) &&
-        (!configuredConnectionId || candidate.providerConnectionId === configuredConnectionId),
-    );
-    if (matching.length > 0) {
-      const primaryMatch = matching[0];
-      const alternates = ranked.filter(
+    if (configuredModel !== STARTER_AGENT_MODEL) {
+      const matching = ranked.filter(
         (candidate) =>
-          !(
-            candidate.provider === primaryMatch?.provider &&
-            candidate.model === primaryMatch?.model &&
-            candidate.providerConnectionId === primaryMatch?.providerConnectionId
-          ),
+          (!configuredProvider || candidate.provider === configuredProvider) &&
+          (!configuredModel || candidate.model === configuredModel) &&
+          (!configuredConnectionId || candidate.providerConnectionId === configuredConnectionId),
       );
-      ranked = [...matching, ...alternates];
-    } else if (configuredModel || configuredProvider) {
-      warnings.push("Agent model is unavailable; Kairo selected an available model instead.");
+      if (matching.length > 0) {
+        const primaryMatch = matching[0];
+        const alternates = ranked.filter(
+          (candidate) =>
+            !(
+              candidate.provider === primaryMatch?.provider &&
+              candidate.model === primaryMatch?.model &&
+              candidate.providerConnectionId === primaryMatch?.providerConnectionId
+            ),
+        );
+        ranked = [...matching, ...alternates];
+      } else if (configuredModel || configuredProvider) {
+        warnings.push("Agent model is unavailable; Kairo selected an available model instead.");
+      }
     }
   }
 
   let primary = ranked[0] ?? null;
-  if (!primary && agent) {
+  if (!primary && agent && agent.description !== STARTER_AGENT_DESCRIPTION) {
     const configured = agent.configuration ?? {};
-    if (configured.modelProvider && configured.model) {
-      primary = scoreModelCandidate(
-        {
-          provider: configured.modelProvider,
-          model: configured.model,
-          displayName: configured.model,
-          providerConnectionId: configured.providerConnectionId ?? null,
-          capabilities: {
-            streaming: configured.modelSettings?.streamResponses !== false,
-            toolCalls: true,
-            structuredOutput: false,
+    const configuredModel = configured.model ?? null;
+    const configuredConnectionId = configured.providerConnectionId ?? null;
+    const discoveredConfigured = candidates.some(
+      (candidate) =>
+        candidate.provider === configured.modelProvider &&
+        candidate.model === configuredModel &&
+        (configuredConnectionId === null ||
+          candidate.providerConnectionId === configuredConnectionId),
+    );
+    if (
+      configured.modelProvider &&
+      configuredModel &&
+      configuredModel !== STARTER_AGENT_MODEL &&
+      !discoveredConfigured
+    ) {
+      const connection = configuredConnectionId
+        ? (
+            await db.db
+              .select({
+                status: providerConnections.status,
+                validationStatus: providerConnections.validationStatus,
+              })
+              .from(providerConnections)
+              .where(
+                and(
+                  eq(providerConnections.id, configuredConnectionId),
+                  eq(providerConnections.organizationId, input.organizationId),
+                ),
+              )
+              .limit(1)
+          )[0]
+        : undefined;
+      const usableConnection = configuredConnectionId
+        ? connection?.status === "active" && connection.validationStatus !== "invalid"
+        : true;
+      if (usableConnection) {
+        primary = scoreModelCandidate(
+          {
+            provider: configured.modelProvider,
+            model: configuredModel,
+            displayName: configuredModel,
+            providerConnectionId: configuredConnectionId,
+            capabilities: {
+              streaming: configured.modelSettings?.streamResponses !== false,
+              toolCalls: true,
+              structuredOutput: false,
+            },
           },
-        },
-        analysis,
-        configured.providerConnectionId ? "active" : "disabled",
-        "unknown",
-      );
-      warnings.push(
-        "Using the agent's configured model because provider discovery is unavailable.",
-      );
+          analysis,
+          connection?.status ?? "active",
+          connection?.validationStatus ?? "unknown",
+        );
+        warnings.push(
+          "Using the agent's configured model because provider discovery is unavailable.",
+        );
+      }
     }
   }
 
@@ -409,11 +481,9 @@ export async function resolveTaskRoute(
     model: primary?.model ?? null,
     providerConnectionId: primary?.providerConnectionId ?? null,
     primary,
-    fallbacks: ranked.slice(1, 5),
+    fallbacks: manualModelSelection ? [] : ranked.slice(1, 5),
     reason,
-    compatible: primary
-      ? !primary.warnings.some((warning) => warning.includes("does not support"))
-      : false,
+    compatible: primary ? primary.incompatibilities.length === 0 : false,
     warnings,
   };
 }

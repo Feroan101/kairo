@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.ts";
+import { jobs, workers } from "../src/db/schema.ts";
 import { transitionExecution } from "../src/executions/service.ts";
+import { claimJob, getJobForExecution } from "../src/jobs/service.ts";
+import { createWorker } from "../src/workers/service.ts";
 import { validAgentConfiguration } from "./helpers/agent-configuration.ts";
 import { createTestDatabase, type TestDatabase } from "./helpers/database.ts";
 
@@ -167,6 +171,48 @@ async function createExecution(
   return response.json() as ExecutionResponse;
 }
 
+async function leaseExecutionAsRunning(input: {
+  organizationId: string;
+  actorUserId: string;
+  executionId: string;
+}): Promise<void> {
+  const db = database().database;
+  const job = await getJobForExecution(db, input.organizationId, input.executionId);
+  expect(job).toBeDefined();
+  const { worker } = await createWorker(db, {
+    organizationId: input.organizationId,
+    actorUserId: input.actorUserId,
+    name: `lease-${randomUUID().slice(0, 8)}`,
+  });
+  const connectionId = randomUUID();
+  await db.db
+    .update(workers)
+    .set({ status: "online", connectionId })
+    .where(eq(workers.id, worker.id));
+  const claimed = await claimJob(db, {
+    organizationId: input.organizationId,
+    workerId: worker.id,
+    connectionId,
+    jobId: job?.id,
+  });
+  expect(claimed).toBeDefined();
+  await transitionExecution(db, {
+    organizationId: input.organizationId,
+    executionId: input.executionId,
+    actorUserId: input.actorUserId,
+    to: "running",
+  });
+}
+
+async function jobGenerationInterruptAt(executionId: string): Promise<Date | null> {
+  const rows = await database()
+    .database.db.select({ requestedAt: jobs.generationInterruptRequestedAt })
+    .from(jobs)
+    .where(eq(jobs.executionId, executionId));
+  expect(rows).toHaveLength(1);
+  return rows[0]?.requestedAt ?? null;
+}
+
 describe("execution API", () => {
   it("creates, lists, and reads executions without exposing agent configuration", async () => {
     const { token } = await setupUser("execution-api-owner");
@@ -312,11 +358,10 @@ describe("execution API", () => {
     expect((cancelled.json() as ExecutionResponse).cancellationRequestedAt).toBeTypeOf("string");
 
     const running = await createExecution(requester.token, organization.id, agent.id);
-    await transitionExecution(database().database, {
+    await leaseExecutionAsRunning({
       organizationId: organization.id,
-      executionId: running.id,
       actorUserId: requester.user.id,
-      to: "running",
+      executionId: running.id,
     });
     const interrupted = await server().inject({
       method: "POST",
@@ -337,6 +382,17 @@ describe("execution API", () => {
     expect(adminRequest.json()).toMatchObject({ status: "cancelling" });
     expect((adminRequest.json() as ExecutionResponse).cancellationRequestedAt).toBeTypeOf("string");
 
+    const afterCancelInterrupt = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, running.id)}/interrupt`,
+      headers: auth(requester.token),
+      payload: { scope: "generation", reason: "Interrupt during cancellation" },
+    });
+    expect(afterCancelInterrupt.statusCode).toBe(409);
+    expect(afterCancelInterrupt.json()).toMatchObject({
+      error: { code: "EXECUTION_CANCELLING" },
+    });
+
     await transitionExecution(database().database, {
       organizationId: organization.id,
       executionId: running.id,
@@ -350,5 +406,107 @@ describe("execution API", () => {
       payload: {},
     });
     expect(terminal.statusCode).toBe(409);
+  });
+
+  it("enforces interrupt preconditions for leases, cancellation, and terminal state", async () => {
+    const { user: owner, token } = await setupUser("execution-api-interrupt-owner");
+    const organization = await createOrganization(token);
+    const agent = await createAgent(token, organization.id);
+
+    const queued = await createExecution(token, organization.id, agent.id);
+    const unleased = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, queued.id)}/interrupt`,
+      headers: auth(token),
+      payload: { scope: "generation", reason: "Interrupt queued job" },
+    });
+    expect(unleased.statusCode).toBe(409);
+    expect(unleased.json()).toMatchObject({
+      error: { code: "EXECUTION_NOT_LEASED" },
+    });
+    expect(await jobGenerationInterruptAt(queued.id)).toBeNull();
+
+    const leased = await createExecution(token, organization.id, agent.id);
+    await leaseExecutionAsRunning({
+      organizationId: organization.id,
+      actorUserId: owner.id,
+      executionId: leased.id,
+    });
+    const interruptUrl = `${executionsUrl(organization.id, leased.id)}/interrupt`;
+    const first = await server().inject({
+      method: "POST",
+      url: interruptUrl,
+      headers: auth(token),
+      payload: { scope: "generation", reason: "  Pause generation  " },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ status: "running" });
+    const firstRequestedAt = await jobGenerationInterruptAt(leased.id);
+    expect(firstRequestedAt).not.toBeNull();
+
+    const repeated = await server().inject({
+      method: "POST",
+      url: interruptUrl,
+      headers: auth(token),
+      payload: { scope: "generation", reason: "Pause again" },
+    });
+    expect(repeated.statusCode).toBe(200);
+    expect(await jobGenerationInterruptAt(leased.id)).toEqual(firstRequestedAt);
+
+    await transitionExecution(database().database, {
+      organizationId: organization.id,
+      executionId: leased.id,
+      actorUserId: owner.id,
+      to: "waiting_for_user",
+    });
+    const alreadyPaused = await server().inject({
+      method: "POST",
+      url: interruptUrl,
+      headers: auth(token),
+      payload: { scope: "generation", reason: "Already paused" },
+    });
+    expect(alreadyPaused.statusCode).toBe(200);
+    expect(alreadyPaused.json()).toMatchObject({ status: "waiting_for_user" });
+
+    const cancellable = await createExecution(token, organization.id, agent.id);
+    await leaseExecutionAsRunning({
+      organizationId: organization.id,
+      actorUserId: owner.id,
+      executionId: cancellable.id,
+    });
+    const cancelled = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, cancellable.id)}/cancel`,
+      headers: auth(token),
+      payload: {},
+    });
+    expect(cancelled.statusCode).toBe(200);
+    const cancelledInterrupt = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, cancellable.id)}/interrupt`,
+      headers: auth(token),
+      payload: { scope: "generation", reason: "Too late" },
+    });
+    expect(cancelledInterrupt.statusCode).toBe(409);
+    expect(cancelledInterrupt.json()).toMatchObject({
+      error: { code: "EXECUTION_CANCELLING" },
+    });
+
+    await transitionExecution(database().database, {
+      organizationId: organization.id,
+      executionId: cancellable.id,
+      actorUserId: owner.id,
+      to: "cancelled",
+    });
+    const finishedInterrupt = await server().inject({
+      method: "POST",
+      url: `${executionsUrl(organization.id, cancellable.id)}/interrupt`,
+      headers: auth(token),
+      payload: { scope: "generation", reason: "After terminal" },
+    });
+    expect(finishedInterrupt.statusCode).toBe(409);
+    expect(finishedInterrupt.json()).toMatchObject({
+      error: { code: "EXECUTION_FINISHED" },
+    });
   });
 });

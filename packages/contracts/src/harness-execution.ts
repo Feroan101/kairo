@@ -12,6 +12,7 @@ export const HarnessModelSchema = Type.Object(
   {
     provider: Type.String({ minLength: 1, maxLength: 64, pattern: PROVIDER_PATTERN }),
     model: Type.String({ minLength: 1, maxLength: 200, pattern: MODEL_PATTERN }),
+    providerConnectionId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
     temperature: Type.Optional(Type.Number({ minimum: 0, maximum: 2 })),
     maxTokens: Type.Optional(Type.Integer({ minimum: 1, maximum: 100000 })),
     timeoutSeconds: Type.Number({ minimum: 0.001, maximum: 300 }),
@@ -101,6 +102,7 @@ export const HarnessProviderCredentialSchema = Type.Object(
       Type.Literal("ollama"),
       Type.Literal("openai"),
     ]),
+    providerConnectionId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
     apiKey: Type.Optional(Type.String({ minLength: 1, maxLength: 10_000 })),
     baseUrl: Type.Optional(Type.String({ minLength: 1, maxLength: 2_048 })),
   },

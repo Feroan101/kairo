@@ -12,6 +12,7 @@ class ModelConfig(BaseModel):
 
     provider: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_.-]*$")
     model: str = Field(min_length=1, max_length=200)
+    provider_connection_id: UUID | None = None
     options: dict[str, OptionValue] = Field(default_factory=dict)
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int | None = Field(default=None, gt=0)
@@ -25,6 +26,8 @@ class ExecutionConfig(BaseModel):
     agent_id: str = Field(min_length=1, max_length=200)
     execution_id: UUID
     job_id: UUID | None = None
+    organization_id: UUID | None = None
+    attempt: int = Field(default=0, ge=0, le=1_000_000)
     task: str = Field(min_length=1)
     system_instructions: str | None = Field(default=None, max_length=8000)
     model: ModelConfig

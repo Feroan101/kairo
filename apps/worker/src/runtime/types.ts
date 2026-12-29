@@ -14,7 +14,7 @@ export interface ContainerResources {
   timeoutMs: number;
 }
 
-export interface ContainerControlChannel {
+export interface ContainerChannel {
   hostPath: string;
   containerPath: string;
 }
@@ -30,10 +30,28 @@ export interface ContainerSpec {
   environment: Readonly<Record<string, string>>;
   user: string;
   workspace: ContainerWorkspace;
-  controlChannel?: ContainerControlChannel;
+  controlChannel?: ContainerChannel;
+  outputChannel?: ContainerChannel;
+  ipcChannel?: ContainerChannel;
   resources: ContainerResources;
   network: "none";
   labels: Readonly<Record<string, string>>;
+}
+
+export interface ContainerExecOptions {
+  command: readonly string[];
+  user: string;
+  workingDir?: string;
+  environment?: Readonly<Record<string, string>>;
+  timeoutMs: number;
+}
+
+export interface ContainerExecResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  truncated: boolean;
 }
 
 export interface RuntimeMount {
@@ -87,5 +105,6 @@ export interface RuntimeBackend {
     containerId: string,
     options: { tailLines: number; maxBytes: number },
   ): Promise<RuntimeContainerLogs>;
+  exec(containerId: string, options: ContainerExecOptions): Promise<ContainerExecResult>;
   close(): Promise<void>;
 }

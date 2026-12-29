@@ -6,6 +6,8 @@ import {
 } from "@kairo/contracts";
 import { RuntimeError } from "../src/runtime/errors.ts";
 import type {
+  ContainerExecOptions,
+  ContainerExecResult,
   ContainerSpec,
   RuntimeBackend,
   RuntimeContainerLogs,
@@ -105,6 +107,18 @@ export class FakeRuntime implements RuntimeBackend {
   readonly startCalls: string[] = [];
   readonly stopCalls: string[] = [];
   readonly removeCalls: string[] = [];
+  readonly execCalls: Array<{ containerId: string; options: ContainerExecOptions }> = [];
+  execResult: ContainerExecResult = {
+    exitCode: 0,
+    stdout: "",
+    stderr: "",
+    timedOut: false,
+    truncated: false,
+  };
+  execHandler?: (
+    containerId: string,
+    options: ContainerExecOptions,
+  ) => Promise<ContainerExecResult> | ContainerExecResult;
   logsValue: RuntimeContainerLogs = {
     stdout: "",
     stderr: "",
@@ -210,6 +224,15 @@ export class FakeRuntime implements RuntimeBackend {
     void containerId;
     void options;
     return this.logsValue;
+  }
+
+  async exec(containerId: string, options: ContainerExecOptions): Promise<ContainerExecResult> {
+    this.execCalls.push({ containerId, options: structuredClone(options) });
+    this.require(containerId);
+    if (this.execHandler) {
+      return this.execHandler(containerId, options);
+    }
+    return structuredClone(this.execResult);
   }
 
   async close(): Promise<void> {

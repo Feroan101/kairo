@@ -136,6 +136,9 @@ def test_streamed_response_is_aggregated_without_exposing_content() -> None:
     assert len(stream_events) == 2
     assert "SUPERSECRET" not in str(stream_events)
     assert set(stream_events[0].payload) == {
+        "jobId",
+        "organizationId",
+        "attempt",
         "requestId",
         "executionId",
         "iteration",

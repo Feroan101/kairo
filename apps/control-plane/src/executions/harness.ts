@@ -9,10 +9,16 @@ const DEFAULT_MAX_TOOL_CALLS = 4;
 const DEFAULT_EXECUTION_TIMEOUT_SECONDS = 120;
 const DEFAULT_GENERATION_INTERRUPT_GRACE_SECONDS = 2;
 
-function modelFromPrimary(provider: string, model: string, primary: HarnessModel): HarnessModel {
+function modelFromCandidate(
+  candidate: ExecutionPlan["primary"],
+  primary: HarnessModel,
+): HarnessModel {
   return {
-    provider,
-    model,
+    provider: candidate.provider,
+    model: candidate.model,
+    ...(candidate.providerConnectionId
+      ? { providerConnectionId: candidate.providerConnectionId }
+      : {}),
     ...(primary.temperature !== undefined ? { temperature: primary.temperature } : {}),
     ...(primary.maxTokens !== undefined ? { maxTokens: primary.maxTokens } : {}),
     timeoutSeconds: primary.timeoutSeconds,
@@ -24,25 +30,29 @@ export function applyExecutionPlanToHarnessSpec(
   spec: HarnessExecutionSpec,
   plan: ExecutionPlan | null | undefined,
 ): HarnessExecutionSpec {
-  if (plan?.mode !== "automatic" || plan.fallbacks.length === 0) {
+  if (plan?.mode !== "automatic") {
     return spec;
   }
 
-  const seen = new Set([`${spec.model.provider}:${spec.model.model}`]);
+  const primary = modelFromCandidate(plan.primary, spec.model);
+  const seen = new Set([
+    `${primary.provider}:${primary.model}:${primary.providerConnectionId ?? ""}`,
+  ]);
   const fallbackModels: HarnessModel[] = [];
   for (const candidate of plan.fallbacks) {
-    const key = `${candidate.provider}:${candidate.model}`;
+    const key = `${candidate.provider}:${candidate.model}:${candidate.providerConnectionId ?? ""}`;
     if (seen.has(key)) {
       continue;
     }
     seen.add(key);
-    fallbackModels.push(modelFromPrimary(candidate.provider, candidate.model, spec.model));
+    fallbackModels.push(modelFromCandidate(candidate, primary));
   }
 
-  if (fallbackModels.length === 0) {
-    return spec;
-  }
-  return { ...spec, fallbackModels };
+  return {
+    ...spec,
+    model: primary,
+    ...(fallbackModels.length > 0 ? { fallbackModels } : {}),
+  };
 }
 
 export function normalizeHarnessExecution(
@@ -70,6 +80,9 @@ export function normalizeHarnessExecution(
     model: {
       provider: configuration.modelProvider,
       model: configuration.model,
+      ...(configuration.providerConnectionId
+        ? { providerConnectionId: configuration.providerConnectionId }
+        : {}),
       ...(settings.temperature !== undefined ? { temperature: settings.temperature } : {}),
       ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
       timeoutSeconds: settings.timeoutSeconds ?? DEFAULT_MODEL_TIMEOUT_SECONDS,
