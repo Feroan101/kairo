@@ -5,6 +5,7 @@ import { executionEvents, executions, jobs } from "../db/schema.ts";
 import { HttpError } from "../errors.ts";
 import { recordAuditEvent } from "../identity/service.ts";
 import { isActiveJobStatus, isJobLeaseExpired } from "../jobs/lifecycle.ts";
+import { publishLiveExecutionChanged, publishLiveExecutionEvent } from "./live-bus.ts";
 
 export interface ExecutionEventSummary {
   eventId: string;
@@ -90,13 +91,24 @@ export async function recordExecutionEvent(
       .onConflictDoNothing({
         target: [executionEvents.executionId, executionEvents.eventId],
       })
-      .returning({ id: executionEvents.id });
+      .returning();
 
-    if (inserted.length === 0 || job.cancellationRequestedAt) {
+    const eventRow = inserted[0];
+    if (!eventRow) {
       return {
-        inserted: inserted.length > 0,
+        inserted: false,
         executionId: job.executionId,
         transition: undefined as string | undefined,
+        event: undefined as ExecutionEventSummary | undefined,
+      };
+    }
+
+    if (job.cancellationRequestedAt) {
+      return {
+        inserted: true,
+        executionId: job.executionId,
+        transition: undefined as string | undefined,
+        event: summarizeEventRow(eventRow) as ExecutionEventSummary | undefined,
       };
     }
 
@@ -137,7 +149,12 @@ export async function recordExecutionEvent(
       transition = updated.length > 0 ? "execution.generation_resumed" : undefined;
     }
 
-    return { inserted: true, executionId: job.executionId, transition };
+    return {
+      inserted: true,
+      executionId: job.executionId,
+      transition,
+      event: summarizeEventRow(eventRow),
+    };
   });
 
   if (result.transition) {
@@ -150,7 +167,40 @@ export async function recordExecutionEvent(
     });
   }
 
+  if (result.event) {
+    publishLiveExecutionEvent({
+      organizationId: input.organizationId,
+      executionId: result.executionId,
+      event: result.event,
+    });
+  }
+  if (result.transition) {
+    publishLiveExecutionChanged({
+      organizationId: input.organizationId,
+      executionId: result.executionId,
+    });
+  }
+
   return result.inserted;
+}
+
+type ExecutionEventRow = typeof executionEvents.$inferSelect;
+
+function summarizeEventRow(row: ExecutionEventRow): ExecutionEventSummary {
+  return {
+    eventId: row.eventId,
+    type: row.type,
+    schemaVersion: row.schemaVersion,
+    occurredAt: row.occurredAt,
+    correlationId: row.correlationId,
+    causationId: row.causationId,
+    source: {
+      component: row.sourceComponent,
+      instanceId: row.sourceInstanceId,
+    },
+    payload: row.payload,
+    receivedAt: row.receivedAt,
+  };
 }
 
 export async function listExecutionEvents(
@@ -170,18 +220,5 @@ export async function listExecutionEvents(
     .orderBy(asc(executionEvents.occurredAt), asc(executionEvents.receivedAt))
     .limit(10_000);
 
-  return rows.map((row) => ({
-    eventId: row.eventId,
-    type: row.type,
-    schemaVersion: row.schemaVersion,
-    occurredAt: row.occurredAt,
-    correlationId: row.correlationId,
-    causationId: row.causationId,
-    source: {
-      component: row.sourceComponent,
-      instanceId: row.sourceInstanceId,
-    },
-    payload: row.payload,
-    receivedAt: row.receivedAt,
-  }));
+  return rows.map(summarizeEventRow);
 }

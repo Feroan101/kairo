@@ -27,6 +27,8 @@ import { api } from "../api/client";
 import { advanceDemoExecution, isDemoMode } from "../api/demo";
 import type { Agent, Execution, ExecutionEvent } from "../api/types";
 import { Badge, Button, Empty, Panel } from "../components/ui";
+import { useExecutionLive } from "../hooks/useExecutionLive";
+import { mergeExecutionEvents } from "../lib/execution-live";
 import { useAuth } from "../store/auth";
 import { useDrafts } from "../store/drafts";
 import { usePreferences } from "../store/preferences";
@@ -117,29 +119,41 @@ export function ExecutionDetailPage() {
   const isActiveStatus = (status: Execution["status"]) =>
     (ACTIVE_STATUSES as readonly string[]).includes(status);
 
+  const demo = isDemoMode();
+  const live = useExecutionLive({ orgId, executionId, token });
+
   const execution = useQuery({
     queryKey: ["execution", orgId, executionId],
     queryFn: async () => {
-      if (isDemoMode()) await advanceDemoExecution(executionId);
+      if (demo) await advanceDemoExecution(executionId);
       return api<Execution>(`/v1/organizations/${orgId}/executions/${executionId}`, { token });
     },
     refetchInterval: (q) => {
       const status = (q.state.data as Execution | undefined)?.status;
-      if (!status || !isActiveStatus(status)) return false;
-      return isDemoMode() ? 1100 : 2000;
+      if (demo) return status && isActiveStatus(status) ? 1100 : false;
+      if (live.status === "live") return status && isActiveStatus(status) ? 15000 : false;
+      return status && !isActiveStatus(status) ? false : 2000;
     },
   });
   const events = useQuery({
     queryKey: ["execution-events", orgId, executionId],
-    queryFn: () =>
-      api<{ events: ExecutionEvent[] }>(
+    queryFn: async () => {
+      const fetched = await api<{ events: ExecutionEvent[] }>(
         `/v1/organizations/${orgId}/executions/${executionId}/events`,
         { token },
-      ),
+      );
+      const previous = qc.getQueryData<{ events: ExecutionEvent[] }>([
+        "execution-events",
+        orgId,
+        executionId,
+      ]);
+      return { events: mergeExecutionEvents(previous?.events ?? [], fetched.events) };
+    },
     refetchInterval: () => {
       const status = execution.data?.status;
-      if (!status || !isActiveStatus(status)) return 10000;
-      return isDemoMode() ? 1100 : 2000;
+      if (demo) return !status || isActiveStatus(status) ? 1100 : 10000;
+      if (live.status === "live") return status && isActiveStatus(status) ? 15000 : false;
+      return status && !isActiveStatus(status) ? 10000 : 2000;
     },
   });
   const agents = useQuery({
@@ -348,6 +362,19 @@ export function ExecutionDetailPage() {
           </div>
         </div>
         <div className="flex items-center gap-2">
+          {!demo && (
+            <Badge
+              tone={
+                live.status === "live" ? "good" : live.status === "reconnecting" ? "warn" : "muted"
+              }
+            >
+              {live.status === "live"
+                ? "Live"
+                : live.status === "reconnecting"
+                  ? "Reconnecting · REST fallback"
+                  : "Connecting"}
+            </Badge>
+          )}
           {e && <Badge tone={tone(e.status)}>{e.status}</Badge>}
           <Button tone="ghost" onClick={runAgain} disabled={!e}>
             <RotateCcw size={14} />

@@ -92,6 +92,8 @@ Server state and local interface state must remain separate. API data should not
 
 The frontend uses authenticated WebSocket connections for live execution events, status updates, and streaming information where appropriate.
 
+Execution detail live updates use `GET /v1/organizations/:organizationId/executions/:executionId/live`, authenticated with a Bearer token header or `["bearer", token]` WebSocket subprotocols (the server only echoes `bearer`). Server frames are `snapshot` (`execution`, `events`), `event` (`event`), `execution` (`execution`), and `pong` (`at`); clients may send `{"type":"ping"}`. Live sockets are not the source of truth: PostgreSQL execution and event records remain authoritative, and the client merges WebSocket payloads with REST queries by `eventId` and falls back to REST polling when the socket is unavailable.
+
 REST remains the primary interface for resource creation, configuration, and retrieval.
 
 ## 4. Control Plane

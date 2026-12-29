@@ -285,6 +285,9 @@ importers:
       vite:
         specifier: ^7.1.7
         version: 7.3.8(@types/node@24.19.2)(jiti@1.21.7)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1)
+      vitest:
+        specifier: 5.1.1
+        version: 5.1.1(@types/node@24.19.2)(vite@7.3.8(@types/node@24.19.2)(jiti@1.21.7)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1))
 
   apps/worker:
     dependencies:

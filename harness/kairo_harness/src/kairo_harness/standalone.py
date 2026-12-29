@@ -125,11 +125,33 @@ class StandaloneHarness:
             return self._registry.names
         return ()
 
+    def _effective_tools(self, config: ExecutionConfig) -> list[Tool]:
+        if not config.tools:
+            return list(self._tools)
+        configured_by_name = {spec.name: spec for spec in config.tools}
+        effective: list[Tool] = []
+        for tool in self._tools:
+            configured = configured_by_name.get(tool.spec.name)
+            if configured is None:
+                continue
+            effective.append(
+                Tool(
+                    tool.spec.model_copy(
+                        update={
+                            "allowed": configured.allowed,
+                            "required_permissions": configured.required_permissions,
+                        }
+                    ),
+                    tool.handler,
+                )
+            )
+        return effective
+
     async def run(
         self, config: ExecutionConfig, *, commands_file: str | None = None
     ) -> StandaloneRunResult:
         sink = _CollectingEventSink(self._event_sink)
-        tool_registry = ToolRegistry(self._tools)
+        tool_registry = ToolRegistry(self._effective_tools(config))
         snapshot = tool_registry.snapshot()
         provider = self._select_provider(config, snapshot)
         executor = RegistryToolExecutor(snapshot, config.granted_permissions)

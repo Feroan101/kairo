@@ -4,7 +4,14 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import type { Agent, ProviderConnection, ProviderModel } from "../api/types";
+import { ToolPermissionsEditor } from "../components/ToolPermissionsEditor";
 import { Badge, Button, Empty, Field, Input, Panel, Select, TextArea } from "../components/ui";
+import {
+  buildAgentConfigurationInput,
+  defaultNewAgentTools,
+  modelToolIssues,
+  type ToolPermissionEntry,
+} from "../lib/agent-config";
 import { useAuth } from "../store/auth";
 
 function configOf(agent: Agent): Record<string, unknown> {
@@ -30,15 +37,18 @@ export function AgentsPage() {
   });
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [provider, setProvider] = useState("");
+  const [connectionId, setConnectionId] = useState("");
   const [model, setModel] = useState("");
+  const [tools, setTools] = useState<ToolPermissionEntry[]>(() => defaultNewAgentTools());
+  const [maxToolCalls, setMaxToolCalls] = useState("32");
+  const [streamResponses, setStreamResponses] = useState(true);
   const [systemInstructions, setSystemInstructions] = useState(
     "Inspect the workspace, make the smallest verified change, and report what you checked.",
   );
   const [error, setError] = useState<string | null>(null);
 
   const connections = (providers.data?.connections ?? []).filter((c) => c.status === "active");
-  const selectedConnection = connections.find((c) => c.type === provider);
+  const selectedConnection = connections.find((c) => c.id === connectionId);
   const models = useQuery({
     queryKey: ["provider-models", orgId, selectedConnection?.id],
     queryFn: () =>
@@ -52,40 +62,50 @@ export function AgentsPage() {
     () => (models.data?.models ?? []).filter((m) => m.available),
     [models.data],
   );
+  const selectedModel = availableModels.find((m) => m.modelId === model);
 
   useEffect(() => {
-    if (!provider && connections[0]) setProvider(connections[0].type);
-  }, [connections, provider]);
+    if (!connectionId && connections[0]) setConnectionId(connections[0].id);
+  }, [connections, connectionId]);
   useEffect(() => {
     if (!model && availableModels[0]) setModel(availableModels[0].modelId);
   }, [availableModels, model]);
 
   const create = useMutation({
-    mutationFn: () =>
-      api<Agent>(`/v1/organizations/${orgId}/agents`, {
+    mutationFn: () => {
+      if (!selectedConnection) throw new Error("Select an active provider connection.");
+      const parsedMaxToolCalls = Number(maxToolCalls);
+      if (
+        !Number.isInteger(parsedMaxToolCalls) ||
+        parsedMaxToolCalls < 0 ||
+        parsedMaxToolCalls > 100
+      ) {
+        throw new Error("Max tool calls must be an integer between 0 and 100.");
+      }
+      return api<Agent>(`/v1/organizations/${orgId}/agents`, {
         method: "POST",
         token,
         body: JSON.stringify({
           name,
           description: description || undefined,
-          configuration: {
-            modelProvider: provider,
+          configuration: buildAgentConfigurationInput({
+            modelProvider: selectedConnection.type,
             model,
-            providerConnectionId: selectedConnection?.id,
-            harnessVersion: "0.1.0",
+            providerConnectionId: selectedConnection.id,
+            tools,
             systemInstructions,
-            capabilities: ["tool-calls", "workspace"],
-            modelSettings: { temperature: 0.2, maxTokens: 4096, streamResponses: true },
+            modelSettings: { temperature: 0.2, maxTokens: 4096, streamResponses },
             executionPolicy: {
               maxIterations: 16,
               maxModelRequests: 16,
-              maxToolCalls: 32,
+              maxToolCalls: parsedMaxToolCalls,
               timeoutSeconds: 1200,
             },
             memoryScope: "private",
-          },
+          }),
         }),
-      }),
+      });
+    },
     onSuccess: async () => {
       setName("");
       setDescription("");
@@ -95,13 +115,18 @@ export function AgentsPage() {
     onError: (e) => setError(e instanceof Error ? e.message : "Failed to create agent"),
   });
 
+  const compatibilityIssues = modelToolIssues(selectedModel?.capabilities, tools, {
+    streamResponses,
+  });
+
   return (
     <div className="mx-auto w-full max-w-6xl space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-3xl font-semibold tracking-tight">Agents</h1>
           <p className="mt-1 text-sm text-muted">
-            Reusable agent definitions with their own model, instructions, and execution policy.
+            Reusable agent definitions with their own model, tools, instructions, and execution
+            policy.
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs text-muted">
@@ -187,19 +212,19 @@ export function AgentsPage() {
             <Field label="Description">
               <Input value={description} onChange={(e) => setDescription(e.target.value)} />
             </Field>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Provider">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field label="Provider connection">
                 <Select
-                  value={provider}
+                  value={connectionId}
                   onChange={(e) => {
-                    setProvider(e.target.value);
+                    setConnectionId(e.target.value);
                     setModel("");
                   }}
                 >
-                  <option value="">Active providers only</option>
+                  <option value="">Select provider...</option>
                   {connections.map((c) => (
-                    <option key={c.id} value={c.type}>
-                      {c.name}
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.type})
                     </option>
                   ))}
                 </Select>
@@ -217,19 +242,59 @@ export function AgentsPage() {
             </div>
             <Field label="System instructions">
               <TextArea
-                rows={5}
+                rows={4}
                 value={systemInstructions}
                 onChange={(e) => setSystemInstructions(e.target.value)}
               />
             </Field>
+            <ToolPermissionsEditor
+              tools={tools}
+              onChange={setTools}
+              maxToolCalls={Number(maxToolCalls)}
+            />
+            <div className="grid grid-cols-2 items-end gap-3">
+              <Field label="Max tool calls per run">
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={maxToolCalls}
+                  onChange={(e) => setMaxToolCalls(e.target.value)}
+                />
+              </Field>
+              <label className="flex items-center gap-2 pb-2 text-xs text-muted">
+                <input
+                  type="checkbox"
+                  checked={streamResponses}
+                  onChange={(e) => setStreamResponses(e.target.checked)}
+                />
+                Stream model responses
+              </label>
+            </div>
+            {compatibilityIssues.length > 0 && (
+              <div className="space-y-1 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-amber-200">
+                {compatibilityIssues.map((issue) => (
+                  <div key={issue}>{issue}</div>
+                ))}
+              </div>
+            )}
             {connections.length === 0 && (
               <div className="text-xs text-amber-200">
                 Connect a provider before creating an agent.
               </div>
             )}
             {error && <div className="text-sm text-danger">{error}</div>}
-            <Button type="submit" disabled={create.isPending || !name || !provider || !model}>
-              Create agent
+            <Button
+              type="submit"
+              disabled={
+                create.isPending ||
+                !name ||
+                !selectedConnection ||
+                !model ||
+                compatibilityIssues.length > 0
+              }
+            >
+              {create.isPending ? "Creating..." : "Create agent"}
             </Button>
           </form>
         </Panel>

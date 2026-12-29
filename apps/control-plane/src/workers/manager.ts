@@ -28,6 +28,7 @@ import type { Database } from "../db/client.ts";
 import { HttpError } from "../errors.ts";
 import { recordExecutionEvent } from "../executions/events.ts";
 import { applyExecutionPlanToHarnessSpec } from "../executions/harness.ts";
+import { publishLiveExecutionChanged } from "../executions/live-bus.ts";
 import { recordAuditEvent } from "../identity/service.ts";
 import { isActiveJobStatus } from "../jobs/lifecycle.ts";
 import {
@@ -565,6 +566,10 @@ export class WorkerConnectionManager {
       this.sendError(connection, "NO_JOB_AVAILABLE", "No eligible job is available");
       return;
     }
+    publishLiveExecutionChanged({
+      organizationId: assignment.job.organizationId,
+      executionId: assignment.job.executionId,
+    });
 
     this.send(
       connection,
@@ -623,6 +628,10 @@ export class WorkerConnectionManager {
       leaseId: message.payload.leaseId,
       to,
     });
+    publishLiveExecutionChanged({
+      organizationId: result.job.organizationId,
+      executionId: result.job.executionId,
+    });
     this.sendJobUpdated(connection, result.job);
   }
 
@@ -644,6 +653,10 @@ export class WorkerConnectionManager {
       to: "failed",
       failureCode: message.payload.failureCode,
       retryable: message.payload.retryable,
+    });
+    publishLiveExecutionChanged({
+      organizationId: result.job.organizationId,
+      executionId: result.job.executionId,
     });
     this.sendJobUpdated(connection, result.job);
     if (result.retried) {
@@ -668,6 +681,10 @@ export class WorkerConnectionManager {
       leaseId: message.payload.leaseId,
       to: "cancelled",
       reason: message.payload.reason,
+    });
+    publishLiveExecutionChanged({
+      organizationId: result.job.organizationId,
+      executionId: result.job.executionId,
     });
     this.sendJobUpdated(connection, result.job);
   }

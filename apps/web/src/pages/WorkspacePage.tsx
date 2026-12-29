@@ -30,10 +30,21 @@ import { useAuth } from "../store/auth";
 import { useDrafts } from "../store/drafts";
 import { usePreferences } from "../store/preferences";
 
-type ManualSelection = { agentId: string; provider: string; model: string; enabled: boolean };
+type ManualSelection = {
+  agentId: string;
+  provider: string;
+  model: string;
+  providerConnectionId: string;
+  enabled: boolean;
+};
 type TaskRouteBody = {
   task: string;
-  manual?: { agentId?: string; provider?: string; model?: string };
+  manual?: {
+    agentId?: string;
+    provider?: string;
+    model?: string;
+    providerConnectionId?: string;
+  };
 };
 
 const suggestions = [
@@ -96,6 +107,7 @@ export function WorkspacePage() {
     agentId: "",
     provider: "",
     model: "",
+    providerConnectionId: "",
   });
 
   const agents = useQuery({
@@ -125,6 +137,7 @@ export function WorkspacePage() {
             agentId: manual.agentId || undefined,
             provider: manual.provider || undefined,
             model: manual.model || undefined,
+            providerConnectionId: manual.providerConnectionId || undefined,
           }
         : undefined,
     }),
@@ -149,8 +162,9 @@ export function WorkspacePage() {
     setManual((m) => ({
       ...m,
       agentId: recommended.id,
-      provider: asString(config.modelProvider) || route.data.provider || "",
-      model: asString(config.model) || route.data.model || "",
+      provider: route.data?.provider || asString(config.modelProvider) || "",
+      model: route.data?.model || asString(config.model) || "",
+      providerConnectionId: route.data?.providerConnectionId ?? "",
     }));
   }, [route.data, manual.agentId, agentList]);
 
@@ -160,9 +174,14 @@ export function WorkspacePage() {
   );
   const effectiveProvider = manual.enabled ? manual.provider : (preview?.provider ?? "");
   const effectiveModel = manual.enabled ? manual.model : (preview?.model ?? "");
-  const selectedConnection = connectionList.find(
-    (p) => p.type === effectiveProvider && p.status === "active",
-  );
+  const selectedConnection =
+    connectionList.find(
+      (p) =>
+        p.status === "active" &&
+        (manual.providerConnectionId
+          ? p.id === manual.providerConnectionId
+          : p.type === effectiveProvider),
+    ) ?? null;
   const models = useQuery({
     queryKey: ["provider-models", orgId, selectedConnection?.id],
     queryFn: () =>
@@ -189,6 +208,7 @@ export function WorkspacePage() {
                 agentId: manual.agentId || undefined,
                 provider: manual.provider || undefined,
                 model: manual.model || undefined,
+                providerConnectionId: manual.providerConnectionId || undefined,
               }
             : undefined,
         }),
@@ -207,11 +227,14 @@ export function WorkspacePage() {
       }
       const payload: Record<string, unknown> = { task: trimmed };
       if (agentId) payload.agentId = agentId;
-      if (manual.enabled && (manual.provider || manual.model)) {
+      if (manual.enabled && (manual.provider || manual.model || manual.providerConnectionId)) {
         payload.manual = {
           ...(manual.agentId ? { agentId: manual.agentId } : {}),
           ...(manual.provider ? { provider: manual.provider } : {}),
           ...(manual.model ? { model: manual.model } : {}),
+          ...(manual.providerConnectionId
+            ? { providerConnectionId: manual.providerConnectionId }
+            : {}),
         };
       }
       return api<Execution>(`/v1/organizations/${orgId}/executions`, {
@@ -410,6 +433,7 @@ export function WorkspacePage() {
                     agentId: candidate.agentId,
                     provider: candidate.provider ?? "",
                     model: candidate.model ?? "",
+                    providerConnectionId: "",
                   });
                   setShowChange(true);
                 }}
@@ -531,6 +555,7 @@ export function WorkspacePage() {
                             agentId: candidate.agentId,
                             provider: candidate.provider ?? "",
                             model: candidate.model ?? "",
+                            providerConnectionId: "",
                           })
                         }
                         className="flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-bg/30 p-3 text-left hover:bg-panel2/60"
@@ -556,12 +581,22 @@ export function WorkspacePage() {
                         const id = e.target.value;
                         const agent = agentList.find((a) => a.id === id);
                         const config = configOf(agent);
+                        const agentConnId = asString(config.providerConnectionId);
+                        const matchedConnection =
+                          connectionList.find(
+                            (p) => p.status === "active" && p.id === agentConnId,
+                          ) ??
+                          connectionList.find(
+                            (p) =>
+                              p.status === "active" && p.type === asString(config.modelProvider),
+                          );
                         setManual((m) => ({
                           ...m,
                           enabled: true,
                           agentId: id,
-                          provider: asString(config.modelProvider),
+                          provider: matchedConnection?.type ?? asString(config.modelProvider),
                           model: asString(config.model),
+                          providerConnectionId: matchedConnection?.id ?? "",
                         }));
                       }}
                     >
@@ -574,24 +609,32 @@ export function WorkspacePage() {
                     </Select>
                   </Field>
                   <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="Provider">
+                    <Field label="Provider connection">
                       <Select
-                        value={manual.provider}
-                        onChange={(e) =>
+                        value={
+                          manual.providerConnectionId ||
+                          connectionList.find(
+                            (p) => p.status === "active" && p.type === manual.provider,
+                          )?.id ||
+                          ""
+                        }
+                        onChange={(e) => {
+                          const selected = connectionList.find((p) => p.id === e.target.value);
                           setManual((m) => ({
                             ...m,
                             enabled: true,
-                            provider: e.target.value,
+                            providerConnectionId: selected?.id ?? "",
+                            provider: selected?.type ?? "",
                             model: "",
-                          }))
-                        }
+                          }));
+                        }}
                       >
                         <option value="">Select provider...</option>
                         {connectionList
                           .filter((p) => p.status === "active")
                           .map((p) => (
-                            <option key={p.id} value={p.type}>
-                              {p.name}
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({p.type})
                             </option>
                           ))}
                       </Select>

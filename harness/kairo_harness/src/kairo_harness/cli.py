@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from kairo_harness.config import ExecutionConfig, ModelConfig
-from kairo_harness.domain import ModelResponse, Usage
+from kairo_harness.domain import ModelResponse, ToolSpec, Usage
 from kairo_harness.errors import HarnessError
 from kairo_harness.events import EventSink
 from kairo_harness.providers.mock import MockProvider
@@ -111,6 +111,19 @@ def build_config_from_input(path: Path) -> ExecutionConfig:
                 stream_responses=bool(item.get("streamResponses", model["streamResponses"])),
             )
         )
+    configured_tools: list[ToolSpec] = []
+    for item in spec.get("tools") or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            raise ValueError("execution tool entries must include a name")
+        configured_tools.append(
+            ToolSpec(
+                name=str(item["name"]),
+                description=f"Tool permission policy for {item['name']}",
+                input_schema={"type": "object"},
+                allowed=bool(item.get("allowed", False)),
+                required_permissions=frozenset(str(p) for p in (item.get("permissions") or [])),
+            )
+        )
     raw_job_id = raw.get("jobId")
     raw_organization_id = raw.get("organizationId")
     config = ExecutionConfig(
@@ -137,6 +150,7 @@ def build_config_from_input(path: Path) -> ExecutionConfig:
             stream_responses=bool(model["streamResponses"]),
         ),
         fallback_models=fallback_models,
+        tools=configured_tools,
         granted_permissions=frozenset(spec.get("grantedPermissions") or []),
         max_iterations=int(policy["maxIterations"]),
         max_model_requests=int(policy["maxModelRequests"]),

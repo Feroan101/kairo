@@ -6,6 +6,8 @@ import { OrganizationIdParamsSchema } from "../identity/schemas.ts";
 import { getJobForExecution } from "../jobs/service.ts";
 import type { WorkerConnectionManager } from "../workers/manager.ts";
 import { listExecutionEvents } from "./events.ts";
+import { executionSummaryResponse } from "./live.ts";
+import { publishLiveExecutionChanged } from "./live-bus.ts";
 import {
   CancelExecutionBodySchema,
   CreateExecutionBodySchema,
@@ -18,7 +20,6 @@ import {
 } from "./schemas.ts";
 import {
   createExecution,
-  type ExecutionSummary,
   getExecution,
   listExecutions,
   requestExecutionCancellation,
@@ -30,16 +31,7 @@ export interface ExecutionRouteOptions {
   manager: WorkerConnectionManager;
 }
 
-function executionResponse(execution: ExecutionSummary) {
-  return {
-    ...execution,
-    startedAt: execution.startedAt?.toISOString() ?? null,
-    finishedAt: execution.finishedAt?.toISOString() ?? null,
-    cancellationRequestedAt: execution.cancellationRequestedAt?.toISOString() ?? null,
-    createdAt: execution.createdAt.toISOString(),
-    updatedAt: execution.updatedAt.toISOString(),
-  };
-}
+const executionResponse = executionSummaryResponse;
 
 export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> = async (
   app,
@@ -223,6 +215,10 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
         request.params.organizationId,
         request.params.executionId,
       );
+      publishLiveExecutionChanged({
+        organizationId: request.params.organizationId,
+        executionId: execution.id,
+      });
       return executionResponse(execution);
     },
   );
@@ -263,6 +259,10 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
         request.params.organizationId,
         request.params.executionId,
       );
+      publishLiveExecutionChanged({
+        organizationId: request.params.organizationId,
+        executionId: execution.id,
+      });
       return executionResponse(execution);
     },
   );

@@ -126,6 +126,8 @@ function seed(): DemoState {
         systemInstructions: "Work only inside the provided workspace. Verify changes with tests.",
         capabilities: ["tool-calls", "coding", "long-context"],
         modelSettings: { temperature: 0.2, maxTokens: 8192, streamResponses: true },
+        tools: [{ name: "run_command", allowed: true, permissions: ["command.execute"] }],
+        grantedPermissions: ["command.execute"],
         executionPolicy: {
           maxIterations: 24,
           maxModelRequests: 24,
@@ -642,10 +644,15 @@ function resolveRoute(
     ? (state.agents.find((a) => a.id === manualAgentId) ?? null)
     : ([...state.agents].sort((a, b) => scoreAgent(b, kind) - scoreAgent(a, kind))[0] ?? null);
   const selectedConfig = selected ? record(selected.configuration) : {};
+  const manualConnectionId = string(manual?.providerConnectionId);
   const provider = string(manual?.provider, string(selectedConfig.modelProvider)) || null;
   const model = string(manual?.model, string(selectedConfig.model)) || null;
   const connection =
-    state.providers.find((p) => p.status === "active" && p.type === provider) ?? null;
+    (manualConnectionId
+      ? state.providers.find((p) => p.id === manualConnectionId && p.status === "active")
+      : undefined) ??
+    state.providers.find((p) => p.status === "active" && p.type === provider) ??
+    null;
   const discovered =
     state.models.find(
       (m) => m.modelId === model && m.providerConnectionId === connection?.id && m.available,
@@ -1039,7 +1046,13 @@ export async function demoApi<T>(
     if (resource === "agents" && id && method === "PATCH") {
       const found = state.agents.find((a) => a.id === id);
       if (!found) throw new Error("Agent not found");
-      found.configuration = record(body.configuration);
+      if (typeof body.name === "string" && body.name.trim()) found.name = body.name.trim();
+      if (body.description !== undefined) {
+        found.description = typeof body.description === "string" ? body.description : null;
+      }
+      if (body.configuration !== undefined) {
+        found.configuration = record(body.configuration);
+      }
       found.updatedAt = new Date().toISOString();
       save(state);
       return respond(found as T);

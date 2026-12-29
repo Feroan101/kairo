@@ -9,6 +9,7 @@ import pytest
 from kairo_harness.cli import build_harness
 from kairo_harness.cli import main as cli_main
 from kairo_harness.config import ExecutionConfig, ModelConfig
+from kairo_harness.domain import ToolSpec
 from kairo_harness.errors import ProviderError
 from kairo_harness.events import EventSink, EventType
 from kairo_harness.providers.mock import MockProvider
@@ -17,8 +18,8 @@ from kairo_harness.providers.registry import ProviderRegistry
 from kairo_harness.sandbox import SandboxedCommandRunner, sandboxed_command_tool
 from kairo_harness.standalone import StandaloneHarness, StandaloneRunResult
 from kairo_harness.state import ExecutionStatus, TerminalReason
-from kairo_harness.tools import ToolRegistry
-from support import make_config, response
+from kairo_harness.tools import Tool, ToolRegistry
+from support import make_config, response, tool_call
 
 
 class RecordingSink(EventSink):
@@ -267,3 +268,110 @@ def test_build_harness_registers_provided_tools() -> None:
         tools=[tool],
     )
     assert harness._tools == (tool,)
+
+
+def make_native_tools() -> tuple[list[Tool], list[list[str]]]:
+    invocations: list[list[str]] = []
+
+    def run_handler(arguments: dict[str, object]) -> str:
+        invocations.append(list(arguments["argv"]))
+        return json.dumps({"exitCode": 0})
+
+    run_tool = Tool(
+        ToolSpec(
+            name="run_command",
+            description="Run a command",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["argv"],
+                "properties": {"argv": {"type": "array", "items": {"type": "string"}}},
+            },
+            allowed=True,
+            required_permissions=frozenset({"command.execute"}),
+        ),
+        run_handler,
+    )
+    echo_tool = Tool(
+        ToolSpec(
+            name="echo",
+            description="Echo",
+            input_schema={"type": "object"},
+            allowed=True,
+        ),
+        lambda args: args,
+    )
+    return [run_tool, echo_tool], invocations
+
+
+def test_standalone_exposes_only_configured_tools_with_granted_permissions() -> None:
+    tools, invocations = make_native_tools()
+    provider = MockProvider(
+        [
+            response("", [tool_call("c1", "run_command", argv=["echo", "hi"])]),
+            response("done"),
+        ]
+    )
+    harness = StandaloneHarness(provider=provider, tools=tools)
+    config = make_config(
+        tools=[
+            ToolSpec(
+                name="run_command",
+                description="Run",
+                input_schema={"type": "object"},
+                allowed=True,
+                required_permissions=frozenset({"command.execute"}),
+            )
+        ],
+        granted_permissions=frozenset({"command.execute"}),
+    )
+
+    run = asyncio.run(harness.run(config))
+
+    assert run.status == ExecutionStatus.COMPLETED
+    assert [spec.name for spec in provider.requests[0].tools] == ["run_command"]
+    assert invocations == [["echo", "hi"]]
+    assert EventType.TOOL_COMPLETED in [event.type for event in run.events]
+
+
+@pytest.mark.parametrize(
+    ("allowed", "granted", "error_code"),
+    [
+        (False, frozenset({"command.execute"}), "tool.forbidden"),
+        (True, frozenset(), "tool.permission_denied"),
+    ],
+)
+def test_standalone_denies_tools_not_allowed_or_not_granted(
+    allowed: bool, granted: frozenset[str], error_code: str
+) -> None:
+    tools, invocations = make_native_tools()
+    provider = MockProvider(
+        [
+            response("", [tool_call("c1", "run_command", argv=["echo", "hi"])]),
+            response("recovered"),
+        ]
+    )
+    harness = StandaloneHarness(provider=provider, tools=tools)
+    config = make_config(
+        tools=[
+            ToolSpec(
+                name="run_command",
+                description="Run",
+                input_schema={"type": "object"},
+                allowed=allowed,
+                required_permissions=frozenset({"command.execute"}),
+            )
+        ],
+        granted_permissions=granted,
+    )
+
+    run = asyncio.run(harness.run(config))
+
+    assert run.status == ExecutionStatus.FAILED
+    assert run.error is not None
+    assert run.error.code == error_code
+    assert provider.requests[0].tools == []
+    assert invocations == []
+    event_types = [event.type for event in run.events]
+    assert EventType.TOOL_STARTED not in event_types
+    assert EventType.EXECUTION_FAILED in event_types
