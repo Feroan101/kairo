@@ -5,6 +5,8 @@ import { RuntimeError } from "./runtime/errors.ts";
 
 const WORKSPACE_NAME_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-\d+-[A-Za-z0-9]{6}$/i;
+const CONTROL_ORPHAN_PATTERN =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-\d+-[A-Za-z0-9]{6})\.(control|control-out|ipc)$/i;
 
 export interface WorkspaceManagerOptions {
   root: string;
@@ -33,19 +35,22 @@ export class WorkspaceManager {
   async create(jobId: string, attempt: number): Promise<string> {
     await this.ensureInitialized();
     const path = await mkdtemp(join(this.resolvedRoot ?? this.root, `${jobId}-${attempt}-`));
-    await chmod(path, 0o700);
     if (
       process.getuid?.() === 0 &&
       (this.containerUser.uid !== 0 || this.containerUser.gid !== 0)
     ) {
       await chown(path, this.containerUser.uid, this.containerUser.gid);
     }
+    await chmod(path, 0o2770);
     return this.assertManagedPath(path);
   }
 
   async cleanup(path: string): Promise<void> {
     const managed = await this.assertManagedPath(path);
     await rm(managed, { recursive: true, force: true, maxRetries: 2 });
+    await rm(`${managed}.control`, { recursive: true, force: true, maxRetries: 2 });
+    await rm(`${managed}.control-out`, { recursive: true, force: true, maxRetries: 2 });
+    await rm(`${managed}.ipc`, { recursive: true, force: true, maxRetries: 2 });
   }
 
   async cleanupOrphans(activePaths: Iterable<string>): Promise<number> {
@@ -63,15 +68,25 @@ export class WorkspaceManager {
     const entries = await readdir(root, { withFileTypes: true });
     let removed = 0;
     for (const entry of entries) {
-      if (!entry.isDirectory() || !WORKSPACE_NAME_PATTERN.test(entry.name)) {
+      if (!entry.isDirectory()) {
         continue;
       }
       const path = join(root, entry.name);
-      if (active.has(path)) {
+      if (WORKSPACE_NAME_PATTERN.test(entry.name)) {
+        if (active.has(path)) {
+          continue;
+        }
+        await rm(path, { recursive: true, force: true, maxRetries: 2 });
+        await rm(`${path}.control`, { recursive: true, force: true, maxRetries: 2 });
+        await rm(`${path}.control-out`, { recursive: true, force: true, maxRetries: 2 });
+        await rm(`${path}.ipc`, { recursive: true, force: true, maxRetries: 2 });
+        removed += 1;
         continue;
       }
-      await rm(path, { recursive: true, force: true, maxRetries: 2 });
-      removed += 1;
+      const control = CONTROL_ORPHAN_PATTERN.exec(entry.name);
+      if (control && !active.has(join(root, control[1] ?? ""))) {
+        await rm(path, { recursive: true, force: true, maxRetries: 2 });
+      }
     }
     return removed;
   }

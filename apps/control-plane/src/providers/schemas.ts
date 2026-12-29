@@ -7,10 +7,13 @@ import {
   ProviderConnectionSettingsSchema,
 } from "./settings.ts";
 
+const UUID_PATTERN =
+  "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+
 export const ProviderConnectionParamsSchema = Type.Object(
   {
     ...OrganizationIdParamsSchema.properties,
-    providerId: Type.String({ format: "uuid" }),
+    providerId: Type.String({ pattern: UUID_PATTERN }),
   },
   { additionalProperties: false },
 );

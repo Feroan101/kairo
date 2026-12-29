@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from uuid import UUID
 
 from kairo_harness.config import ExecutionConfig
 from kairo_harness.context import ContextBuilder
@@ -77,6 +78,7 @@ class StandaloneHarness:
         self._event_sink = event_sink
         self._context_builder = context_builder
         self._close_registry = close_registry
+        self._connection_registries: dict[UUID, ProviderRegistry] = {}
         self._runner: ExecutionRunner | None = None
 
     @classmethod
@@ -123,7 +125,9 @@ class StandaloneHarness:
             return self._registry.names
         return ()
 
-    async def run(self, config: ExecutionConfig) -> StandaloneRunResult:
+    async def run(
+        self, config: ExecutionConfig, *, commands_file: str | None = None
+    ) -> StandaloneRunResult:
         sink = _CollectingEventSink(self._event_sink)
         tool_registry = ToolRegistry(self._tools)
         snapshot = tool_registry.snapshot()
@@ -136,6 +140,8 @@ class StandaloneHarness:
             sink,
             tool_registry=snapshot,
             context_builder=self._context_builder,
+            commands_file=commands_file,
+            provider_resolver=self._resolve_provider,
         )
         self._runner = runner
 
@@ -162,6 +168,8 @@ class StandaloneHarness:
         await self.shutdown()
         if self._close_registry and self._registry is not None:
             await self._registry.aclose()
+        for registry in self._connection_registries.values():
+            await registry.aclose()
 
     async def __aenter__(self) -> StandaloneHarness:
         return self
@@ -174,8 +182,38 @@ class StandaloneHarness:
         config: ExecutionConfig,
         tool_registry: ToolRegistrySnapshot,
     ) -> ModelProvider:
+        if config.model.provider_connection_id is not None:
+            provider = self._resolve_provider(
+                config.model.provider, config.model.provider_connection_id
+            )
+            if provider is not self._provider:
+                provider.require_capabilities(
+                    config.model.model,
+                    streaming=config.model.stream_responses,
+                    tool_calls=bool(tool_registry.specs()),
+                )
+            return provider
         if self._provider is not None:
             return self._provider
         if self._registry is None:
             raise ConfigError("No provider registry is configured")
         return self._registry.select(config.model, tools=tool_registry.specs())
+
+    def _resolve_provider(
+        self,
+        provider_name: str,
+        provider_connection_id: UUID | None = None,
+    ) -> ModelProvider:
+        if provider_connection_id is not None:
+            registry = self._connection_registries.get(provider_connection_id)
+            if registry is None:
+                registry = ProviderRegistry.from_connection(provider_name, provider_connection_id)
+                if registry is not None:
+                    self._connection_registries[provider_connection_id] = registry
+            if registry is not None:
+                return registry.get(provider_name)
+        if self._provider is not None and self._provider.name == provider_name:
+            return self._provider
+        if self._registry is None:
+            raise ConfigError("No provider registry is configured")
+        return self._registry.get(provider_name)

@@ -1,8 +1,11 @@
-import type { Container, ContainerInfo, ContainerInspectInfo } from "dockerode";
+import { PassThrough } from "node:stream";
+import type { Container, ContainerInfo, ContainerInspectInfo, MountSettings } from "dockerode";
 import Dockerode from "dockerode";
 import type { DockerConnection } from "../config.ts";
 import { errorMessage, RuntimeError } from "./errors.ts";
 import type {
+  ContainerExecOptions,
+  ContainerExecResult,
   ContainerSpec,
   RuntimeBackend,
   RuntimeContainerLogs,
@@ -11,10 +14,31 @@ import type {
   RuntimeInfo,
   RuntimeMount,
 } from "./types.ts";
-import { validateContainerSpec } from "./validation.ts";
+import { validateContainerExec, validateContainerSpec } from "./validation.ts";
 
 const MAX_TAIL_LINES = 2_000;
 const MAX_LOG_BYTES = 1_048_576;
+
+const MAX_EXEC_STREAM_BYTES = 262_144;
+const EXEC_INSPECT_POLL_MS = 50;
+const EXEC_INSPECT_SETTLE_MS = 3_000;
+
+interface ExecInspectSnapshot {
+  ExitCode?: number | null;
+  Running?: boolean;
+}
+
+function sliceUtf8(value: Buffer, maxBytes: number): string {
+  if (value.length <= maxBytes) return value.toString("utf8");
+  let end = maxBytes;
+  while (end > 0 && ((value[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+  if (end === 0) return "";
+  const first = value[end] ?? 0;
+  const sequenceLength =
+    first < 0x80 ? 1 : first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : first >= 0xc0 ? 2 : 1;
+  const cut = end + sequenceLength > maxBytes ? end : maxBytes;
+  return value.subarray(0, cut).toString("utf8");
+}
 
 export interface DockerRuntimeOptions {
   connection: DockerConnection;
@@ -217,6 +241,9 @@ export class DockerRuntime implements RuntimeBackend {
     validateContainerSpec(spec);
     const tmpfsSize = Math.max(1_048_576, Math.floor(spec.resources.tmpfsBytes));
     try {
+      const tmpfs: Record<string, string> = {
+        "/tmp": `rw,noexec,nosuid,nodev,size=${tmpfsSize}`,
+      };
       const container = (await this.docker.createContainer({
         name: containerName(spec.jobId),
         Image: spec.image,
@@ -235,14 +262,53 @@ export class DockerRuntime implements RuntimeBackend {
           AutoRemove: false,
           Mounts: [
             {
-              Type: "bind",
+              Type: "bind" as const,
               Source: spec.workspace.hostPath,
               Target: spec.workspace.containerPath,
               ReadOnly: spec.workspace.readOnly,
               BindOptions: {
-                Propagation: "rprivate",
+                Propagation: "rprivate" as const,
               },
             },
+            ...(spec.controlChannel
+              ? ([
+                  {
+                    Type: "bind" as const,
+                    Source: spec.controlChannel.hostPath,
+                    Target: spec.controlChannel.containerPath,
+                    ReadOnly: true,
+                    BindOptions: {
+                      Propagation: "rprivate" as const,
+                    },
+                  },
+                ] satisfies MountSettings[])
+              : []),
+            ...(spec.outputChannel
+              ? ([
+                  {
+                    Type: "bind" as const,
+                    Source: spec.outputChannel.hostPath,
+                    Target: spec.outputChannel.containerPath,
+                    ReadOnly: false,
+                    BindOptions: {
+                      Propagation: "rprivate" as const,
+                    },
+                  },
+                ] satisfies MountSettings[])
+              : []),
+            ...(spec.ipcChannel
+              ? ([
+                  {
+                    Type: "bind" as const,
+                    Source: spec.ipcChannel.hostPath,
+                    Target: spec.ipcChannel.containerPath,
+                    ReadOnly: false,
+                    BindOptions: {
+                      Propagation: "rprivate" as const,
+                    },
+                  },
+                ] satisfies MountSettings[])
+              : []),
           ],
           CapDrop: ["ALL"],
           CapAdd: [],
@@ -256,9 +322,7 @@ export class DockerRuntime implements RuntimeBackend {
           PidsLimit: spec.resources.pidsLimit,
           Init: true,
           OomKillDisable: false,
-          Tmpfs: {
-            "/tmp": `rw,noexec,nosuid,nodev,size=${tmpfsSize}`,
-          },
+          Tmpfs: tmpfs,
           LogConfig: {
             Type: "json-file",
             Config: {
@@ -353,6 +417,124 @@ export class DockerRuntime implements RuntimeBackend {
       return demultiplexLogs(buffer, Math.max(1, Math.min(options.maxBytes, MAX_LOG_BYTES)));
     } catch (error) {
       throw dockerError(error, "logs");
+    }
+  }
+
+  async exec(containerId: string, options: ContainerExecOptions): Promise<ContainerExecResult> {
+    validateContainerExec(options);
+    const timeoutMs = Math.ceil(options.timeoutMs);
+    try {
+      const container = this.docker.getContainer(containerId);
+      const containerInfo = await container.inspect();
+      const environment: Record<string, string> = {};
+      const inherited: unknown = containerInfo.Config?.Env;
+      if (Array.isArray(inherited)) {
+        for (const entry of inherited) {
+          if (typeof entry !== "string") continue;
+          const separator = entry.indexOf("=");
+          const key = separator === -1 ? entry : entry.slice(0, separator);
+          if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key)) {
+            environment[key] = "";
+          }
+        }
+      }
+      if (environment.PATH === "") {
+        environment.PATH = "/usr/local/bin:/usr/bin:/bin";
+      }
+      for (const [key, value] of Object.entries(options.environment ?? {})) {
+        environment[key] = value;
+      }
+      const exec = await container.exec({
+        Cmd: [...options.command],
+        User: options.user,
+        ...(options.workingDir !== undefined ? { WorkingDir: options.workingDir } : {}),
+        Env: Object.entries(environment).map(([key, value]) => `${key}=${value}`),
+        AttachStdout: true,
+        AttachStderr: true,
+        Tty: false,
+      });
+      const stream = await exec.start({ hijack: true, stdin: false });
+      const out = new PassThrough();
+      const err = new PassThrough();
+
+      let stdout = "";
+      let stderr = "";
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let truncated = false;
+      let timerFired = false;
+
+      out.on("data", (chunk: Buffer | string) => {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const remaining = MAX_EXEC_STREAM_BYTES - stdoutBytes;
+        if (remaining <= 0) {
+          if (buffer.length > 0) truncated = true;
+          return;
+        }
+        stdout += sliceUtf8(buffer, remaining);
+        stdoutBytes += Math.min(buffer.length, remaining);
+        if (buffer.length > remaining) truncated = true;
+      });
+      err.on("data", (chunk: Buffer | string) => {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const remaining = MAX_EXEC_STREAM_BYTES - stderrBytes;
+        if (remaining <= 0) {
+          if (buffer.length > 0) truncated = true;
+          return;
+        }
+        stderr += sliceUtf8(buffer, remaining);
+        stderrBytes += Math.min(buffer.length, remaining);
+        if (buffer.length > remaining) truncated = true;
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (error?: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (error !== undefined && !timerFired) {
+            out.destroy();
+            err.destroy();
+            reject(error);
+          } else {
+            queueMicrotask(() => resolve());
+          }
+        };
+        const timer = setTimeout(() => {
+          timerFired = true;
+          stream.destroy();
+        }, timeoutMs);
+        timer.unref?.();
+
+        stream.once("error", (error: unknown) => finish(error));
+        stream.once("end", () => finish());
+        stream.once("close", () => finish());
+        this.docker.modem.demuxStream(stream, out, err);
+      });
+
+      let inspected = (await exec.inspect()) as ExecInspectSnapshot;
+      if (timerFired && inspected.Running) {
+        const deadline = Date.now() + EXEC_INSPECT_SETTLE_MS;
+        while (inspected.Running && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, EXEC_INSPECT_POLL_MS));
+          inspected = (await exec.inspect()) as ExecInspectSnapshot;
+        }
+      }
+      const exitCode =
+        typeof inspected.ExitCode === "number" && Number.isInteger(inspected.ExitCode)
+          ? inspected.ExitCode
+          : null;
+      return {
+        exitCode,
+        stdout,
+        stderr,
+        timedOut: timerFired || exitCode === 124,
+        truncated,
+      };
+    } catch (error) {
+      if (error instanceof RuntimeError) throw error;
+      throw dockerError(error, "exec");
     }
   }
 

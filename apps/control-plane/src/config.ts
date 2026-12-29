@@ -7,6 +7,7 @@ const ServerEnvironmentSchema = Type.Object({
   SESSION_TTL_SECONDS: Type.Optional(Type.String({ pattern: "^[0-9]+$" })),
   PROVIDER_ENCRYPTION_KEY: Type.Optional(Type.String({ minLength: 1 })),
   PROVIDER_BASE_URL_ALLOWLIST: Type.Optional(Type.String({ minLength: 1 })),
+  WEB_ORIGIN: Type.Optional(Type.String({ minLength: 1 })),
   LOG_LEVEL: Type.Optional(
     Type.Union([
       Type.Literal("fatal"),
@@ -28,6 +29,7 @@ export interface ServerConfig {
   sessionTtlSeconds: number;
   providerEncryptionKey?: Buffer;
   providerBaseUrlAllowlist?: readonly string[];
+  webOrigin: string;
   logLevel: ServerEnvironment["LOG_LEVEL"];
 }
 
@@ -120,6 +122,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     ),
     providerEncryptionKey: providerEncryptionKey(environment.PROVIDER_ENCRYPTION_KEY),
     providerBaseUrlAllowlist: providerBaseUrlAllowlist(environment.PROVIDER_BASE_URL_ALLOWLIST),
+    webOrigin: (environment.WEB_ORIGIN ?? "http://127.0.0.1:5173").replace(/\/+$/, ""),
     logLevel: environment.LOG_LEVEL ?? "info",
   };
 }

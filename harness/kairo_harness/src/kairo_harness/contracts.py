@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 type EnvelopeKind = Literal["message-envelope", "event-envelope"]
 
@@ -121,6 +122,30 @@ class EventEnvelope(BaseModel):
     causationId: str | None = None
     source: Source
     payload: dict[str, Any]
+
+
+class HarnessCommandBase(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schemaVersion: Literal["1.0.0"]
+    commandId: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9._:-]+$")
+    jobId: UUID
+    executionId: UUID
+    requestedAt: AwareDatetime
+
+
+class GenerationInterruptCommand(HarnessCommandBase):
+    type: Literal["generation.interrupt"]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class GenerationResumeCommand(HarnessCommandBase):
+    type: Literal["generation.resume"]
+
+
+HarnessCommandModel = Annotated[
+    GenerationInterruptCommand | GenerationResumeCommand, Field(discriminator="type")
+]
 
 
 def to_message_envelope(value: object) -> MessageEnvelope:

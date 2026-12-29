@@ -70,12 +70,18 @@ class AnthropicConfig(ProviderAdapterConfig):
 
 
 class AnthropicProvider(ModelProvider):
-    def __init__(self, config: AnthropicConfig, client: AsyncAnthropic | None = None) -> None:
+    def __init__(
+        self,
+        config: AnthropicConfig,
+        client: AsyncAnthropic | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
         self.config = config
         self._owns_client = client is None
         if client is None:
             client = AsyncAnthropic(
-                api_key=config.api_key(),
+                api_key=config.api_key(environ),
                 base_url=str(config.base_url) if config.base_url else None,
                 timeout=config.timeout_seconds,
                 max_retries=config.max_retries,

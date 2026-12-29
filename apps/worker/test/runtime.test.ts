@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import type Dockerode from "dockerode";
 import { describe, expect, it } from "vitest";
 import { DockerRuntime } from "../src/runtime/docker.ts";
@@ -116,6 +117,96 @@ describe("container specification validation", () => {
     ).toThrow(/workspace/);
   });
 
+  it("rejects a control channel inside the workspace", () => {
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          controlChannel: {
+            hostPath: "/tmp/kairo/workspaces/job/.kairo-control",
+            containerPath: "/kairo-control",
+          },
+        }),
+      ),
+    ).toThrow(/outside the execution workspace/);
+  });
+
+  it("rejects an arbitrary control channel destination", () => {
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          controlChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.control",
+            containerPath: "/workspace/.kairo/commands",
+          },
+        }),
+      ),
+    ).toThrow(/control channel container path/);
+  });
+
+  it("rejects an output channel inside the workspace or overlapping the control channel", () => {
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          outputChannel: {
+            hostPath: "/tmp/kairo/workspaces/job/.kairo-output",
+            containerPath: "/kairo-output",
+          },
+        }),
+      ),
+    ).toThrow(/outside the execution workspace/);
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          controlChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.control",
+            containerPath: "/kairo-control",
+          },
+          outputChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.control",
+            containerPath: "/kairo-output",
+          },
+        }),
+      ),
+    ).toThrow(/separate from the control channel/);
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          outputChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.control-out",
+            containerPath: "/workspace/output",
+          },
+        }),
+      ),
+    ).toThrow(/output channel container path/);
+  });
+
+  it("validates the ipc channel destination and separation from other channels", () => {
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          ipcChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.ipc",
+            containerPath: "/workspace/ipc",
+          },
+        }),
+      ),
+    ).toThrow(/ipc channel container path/);
+    expect(() =>
+      validateContainerSpec(
+        spec({
+          controlChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.control",
+            containerPath: "/kairo-control",
+          },
+          ipcChannel: {
+            hostPath: "/tmp/kairo/workspaces/job.control/sub",
+            containerPath: "/kairo-ipc",
+          },
+        }),
+      ),
+    ).toThrow(/separate from the control channel/);
+  });
+
   it("validates managed container ownership", () => {
     const state = {
       labels: { "kairo.managed": "true", "kairo.jobId": IDS.job },
@@ -184,6 +275,123 @@ describe("DockerRuntime", () => {
     });
   });
 
+  it("mounts the control channel read-only outside the workspace", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const container = {
+      inspect: async () => inspectInfo(created[0] ?? {}),
+    };
+    const docker = {
+      info: async () => ({
+        ServerVersion: "27.0.0",
+        OSType: "linux",
+        Architecture: "x64",
+        NCPU: 4,
+        MemTotal: 8_589_934_592,
+      }),
+      createContainer: async (options: Record<string, unknown>) => {
+        created.push(options);
+        return container;
+      },
+      getContainer: () => container,
+      listContainers: async () => [],
+    } as unknown as Dockerode;
+
+    const runtime = new DockerRuntime({
+      connection: { socketPath: "/tmp/docker.sock" },
+      docker,
+    });
+
+    await runtime.create(
+      spec({
+        controlChannel: {
+          hostPath: "/tmp/kairo/workspaces/job.control",
+          containerPath: "/kairo-control",
+        },
+      }),
+    );
+    const hostConfig = created[0]?.HostConfig as Record<string, unknown>;
+    expect(hostConfig.Mounts).toEqual([
+      {
+        Type: "bind",
+        Source: "/tmp/kairo/workspaces/job",
+        Target: "/workspace",
+        ReadOnly: false,
+        BindOptions: { Propagation: "rprivate" },
+      },
+      {
+        Type: "bind",
+        Source: "/tmp/kairo/workspaces/job.control",
+        Target: "/kairo-control",
+        ReadOnly: true,
+        BindOptions: { Propagation: "rprivate" },
+      },
+    ]);
+  });
+
+  it("mounts the writable output channel separately from the read-only control channel", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const container = {
+      inspect: async () => inspectInfo(created[0] ?? {}),
+    };
+    const docker = {
+      info: async () => ({
+        ServerVersion: "27.0.0",
+        OSType: "linux",
+        Architecture: "x64",
+        NCPU: 4,
+        MemTotal: 8_589_934_592,
+      }),
+      createContainer: async (options: Record<string, unknown>) => {
+        created.push(options);
+        return container;
+      },
+      getContainer: () => container,
+      listContainers: async () => [],
+    } as unknown as Dockerode;
+
+    const runtime = new DockerRuntime({
+      connection: { socketPath: "/tmp/docker.sock" },
+      docker,
+    });
+
+    await runtime.create(
+      spec({
+        controlChannel: {
+          hostPath: "/tmp/kairo/workspaces/job.control",
+          containerPath: "/kairo-control",
+        },
+        outputChannel: {
+          hostPath: "/tmp/kairo/workspaces/job.control-out",
+          containerPath: "/kairo-output",
+        },
+      }),
+    );
+    const hostConfig = created[0]?.HostConfig as Record<string, unknown>;
+    expect(hostConfig.Mounts).toEqual([
+      {
+        Type: "bind",
+        Source: "/tmp/kairo/workspaces/job",
+        Target: "/workspace",
+        ReadOnly: false,
+        BindOptions: { Propagation: "rprivate" },
+      },
+      {
+        Type: "bind",
+        Source: "/tmp/kairo/workspaces/job.control",
+        Target: "/kairo-control",
+        ReadOnly: true,
+        BindOptions: { Propagation: "rprivate" },
+      },
+      {
+        Type: "bind",
+        Source: "/tmp/kairo/workspaces/job.control-out",
+        Target: "/kairo-output",
+        ReadOnly: false,
+        BindOptions: { Propagation: "rprivate" },
+      },
+    ]);
+  });
+
   it("reads runtime information", async () => {
     const docker = {
       info: async () => ({
@@ -235,6 +443,160 @@ describe("DockerRuntime", () => {
     const truncated = await runtime.logs("container-1", { tailLines: 10, maxBytes: 3 });
     expect(truncated.stdout).toBe("hel");
     expect(truncated.truncated).toBe(true);
+  });
+
+  it("mounts output and ipc channels with expected read/write modes", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const container = {
+      inspect: async () => inspectInfo(created[0] ?? {}),
+    };
+    const docker = {
+      createContainer: async (options: Record<string, unknown>) => {
+        created.push(options);
+        return container;
+      },
+      getContainer: () => container,
+    } as unknown as Dockerode;
+    const runtime = new DockerRuntime({
+      connection: { socketPath: "/tmp/docker.sock" },
+      docker,
+    });
+
+    await runtime.create(
+      spec({
+        controlChannel: {
+          hostPath: "/tmp/kairo/workspaces/job.control",
+          containerPath: "/kairo-control",
+        },
+        outputChannel: {
+          hostPath: "/tmp/kairo/workspaces/job.control-out",
+          containerPath: "/kairo-output",
+        },
+        ipcChannel: {
+          hostPath: "/tmp/kairo/workspaces/job.ipc",
+          containerPath: "/kairo-ipc",
+        },
+      }),
+    );
+
+    const hostConfig = created[0]?.HostConfig as {
+      Mounts: Array<{ Target: string; ReadOnly: boolean }>;
+    };
+    expect(hostConfig.Mounts.map((mount) => [mount.Target, mount.ReadOnly])).toEqual([
+      ["/workspace", false],
+      ["/kairo-control", true],
+      ["/kairo-output", false],
+      ["/kairo-ipc", false],
+    ]);
+  });
+
+  it("executes commands with bounded demuxed output and blanks inherited secrets", async () => {
+    let receivedExec: Record<string, unknown> | undefined;
+    const stream = new PassThrough();
+    const execHandle = {
+      start: async () => stream,
+      inspect: async () => ({ ExitCode: 0, Running: false }),
+    };
+    const container = {
+      inspect: async () => ({
+        Config: {
+          Env: ["OPENAI_API_KEY=sk-inherited-secret", "UNLISTED_TOKEN=tok-secret", "PATH=/usr/bin"],
+        },
+      }),
+      exec: async (options: Record<string, unknown>) => {
+        receivedExec = options;
+        return execHandle;
+      },
+    };
+    const docker = {
+      getContainer: () => container,
+      modem: {
+        demuxStream: (input: PassThrough, out: PassThrough, err: PassThrough) => {
+          input.on("data", (chunk: Buffer) => out.write(chunk));
+          input.on("end", () => {
+            err.write("warn-line");
+            out.end();
+            err.end();
+          });
+        },
+      },
+    } as unknown as Dockerode;
+    const runtime = new DockerRuntime({
+      connection: { socketPath: "/tmp/docker.sock" },
+      docker,
+    });
+    const pending = runtime.exec("container-1", {
+      command: ["echo", "hi"],
+      user: "20002:20001",
+      workingDir: "/workspace",
+      environment: { OPENAI_API_KEY: "", PATH: "/custom/bin", HOME: "/tmp" },
+      timeoutMs: 5_000,
+    });
+    stream.end("hello-out");
+    const result = await pending;
+
+    expect(result).toEqual({
+      exitCode: 0,
+      stdout: "hello-out",
+      stderr: "warn-line",
+      timedOut: false,
+      truncated: false,
+    });
+    expect(receivedExec?.User).toBe("20002:20001");
+    expect(receivedExec?.Cmd).toEqual(["echo", "hi"]);
+    const env = receivedExec?.Env as string[];
+    expect(env).toContain("UNLISTED_TOKEN=");
+    expect(env).not.toContain("UNLISTED_TOKEN=tok-secret");
+    expect(env).toContain("OPENAI_API_KEY=");
+    expect(env).not.toContain("OPENAI_API_KEY=sk-inherited-secret");
+    expect(env).toContain("PATH=/custom/bin");
+  });
+
+  it("marks timed-out execs when the worker timer fires", async () => {
+    const stream = new PassThrough();
+    const execHandle = {
+      start: async () => stream,
+      inspect: async () => ({ ExitCode: 124, Running: false }),
+    };
+    const docker = {
+      getContainer: () => ({
+        inspect: async () => ({ Config: { Env: [] } }),
+        exec: async () => execHandle,
+      }),
+      modem: { demuxStream: () => undefined },
+    } as unknown as Dockerode;
+    const runtime = new DockerRuntime({
+      connection: { socketPath: "/tmp/docker.sock" },
+      docker,
+    });
+
+    const result = await runtime.exec("container-1", {
+      command: ["sleep", "30"],
+      user: "20002:20001",
+      timeoutMs: 100,
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).toBe(124);
+  });
+
+  it("rejects root exec users before calling Docker", async () => {
+    const runtime = new DockerRuntime({
+      connection: { socketPath: "/tmp/docker.sock" },
+      docker: {
+        getContainer: () => {
+          throw new Error("must not be called");
+        },
+      } as unknown as Dockerode,
+    });
+
+    await expect(
+      runtime.exec("container-1", {
+        command: ["id"],
+        user: "0:0",
+        timeoutMs: 1_000,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CONTAINER_SPEC" });
   });
 
   it("maps runtime connection failures", async () => {

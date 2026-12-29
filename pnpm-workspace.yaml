@@ -4,5 +4,6 @@ packages:
 allowBuilds:
   cpu-features: false
   esbuild: true
+  pnpm: true
   protobufjs: false
   ssh2: false

@@ -3,7 +3,7 @@ import type { WorkerCapabilities } from "@kairo/contracts";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAgent } from "../src/agents/service.ts";
-import { auditEvents, executions, jobs } from "../src/db/schema.ts";
+import { agents, auditEvents, executions, jobs } from "../src/db/schema.ts";
 import {
   createExecution,
   requestExecutionCancellation,
@@ -323,6 +323,50 @@ describe("job coordination", () => {
     ).toBeUndefined();
   });
 
+  it("claims jobs with the harness spec snapshotted at execution creation", async () => {
+    const db = database().database;
+    const { owner, organization, agent } = await setupOrganization("job-snapshot");
+    const { job } = await createQueuedJob({
+      organizationId: organization.id,
+      userId: owner.id,
+      agentId: agent.id,
+      task: "Snapshot me",
+    });
+    const worker = await onlineWorker({
+      organizationId: organization.id,
+      userId: owner.id,
+      name: "snapshot-worker",
+      capabilities: { runtime: "docker" },
+    });
+
+    await db.db
+      .update(agents)
+      .set({
+        configuration: {
+          ...validAgentConfiguration(),
+          model: "gpt-5-mini",
+          systemInstructions: "Changed after execution creation",
+          modelSettings: {
+            ...validAgentConfiguration().modelSettings,
+            streamResponses: false,
+          },
+        },
+      })
+      .where(eq(agents.id, agent.id));
+
+    const claim = await claimJob(db, {
+      organizationId: organization.id,
+      workerId: worker.worker.id,
+      connectionId: worker.connectionId,
+      jobId: job.id,
+    });
+
+    expect(claim?.harnessSpec).toMatchObject({
+      model: { provider: "openai", model: "gpt-5", streamResponses: true },
+      systemInstructions: "You are a helpful coding agent.",
+    });
+  });
+
   it("renews leases only for the current owner and connection", async () => {
     const db = database().database;
     const { owner, organization, agent } = await setupOrganization("job-lease");
@@ -398,9 +442,20 @@ describe("job coordination", () => {
       connectionId: replacementConnection,
       jobId: job.id,
       leaseId: claim.job.leaseId,
+      leaseDurationSeconds: 45,
+      now,
     });
-    expect(renewed.leaseExpiresAt?.getTime()).toBeGreaterThan(
-      claim.job.leaseExpiresAt?.getTime() ?? 0,
+
+    expect(renewed.leaseExpiresAt?.getTime()).toBe(now.getTime() + 45_000);
+    expect(renewed.lastLeaseRenewedAt?.toISOString()).toBe(now.toISOString());
+    expect(renewed.workerId).toBe(first.worker.id);
+    expect(renewed.leaseId).toBe(claim.job.leaseId);
+
+    const stored = await db.db.select().from(jobs).where(eq(jobs.id, job.id)).limit(1);
+    expect(stored[0]?.workerId).toBe(first.worker.id);
+    expect(stored[0]?.leaseId).toBe(claim.job.leaseId);
+    expect(stored[0]?.leaseExpiresAt?.toISOString()).toBe(
+      new Date(now.getTime() + 45_000).toISOString(),
     );
   });
 

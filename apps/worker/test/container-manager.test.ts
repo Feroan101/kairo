@@ -1,7 +1,8 @@
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ContainerExit, ContainerManager } from "../src/container-manager.ts";
 import { harnessFiles } from "../src/harness.ts";
 import type { ContainerSpec } from "../src/runtime/types.ts";
@@ -17,8 +18,11 @@ const managerConfig = {
   pollIntervalMs: 10,
   outputTailBytes: 4_096,
   runtimeImage: "kairo-harness:test",
+  allowedRuntimeImages: ["kairo-harness:test", "kairo-harness-coding:local"],
   containerCommand: ["sleep", "60"],
+  containerEnvironment: {},
   containerUser: { uid: 20_001, gid: 20_001 },
+  toolUser: { uid: 20_002, gid: 20_001 },
   network: "none" as const,
   credentialInjection: false,
 };
@@ -179,6 +183,23 @@ describe("ContainerManager", () => {
     expect(exits[0]?.timedOut).toBe(true);
   });
 
+  it("writes generation interrupt commands into the durable command file", async () => {
+    const result = await manager.ensure(assignment(), IDS.worker, { allowCreate: true });
+    expect(result.kind).toBe("running");
+    if (result.kind !== "running") {
+      return;
+    }
+    const delivered = await manager.interruptGeneration(IDS.job, {
+      commandId: "interrupt:test",
+      requestedAt: "2026-01-02T00:00:00.000Z",
+      reason: "esc",
+    });
+    expect(delivered).toBe(true);
+    const commands = await readFile(harnessFiles(result.workspacePath).hostCommands, "utf8");
+    expect(commands).toContain('"type":"generation.interrupt"');
+    expect(commands).toContain('"reason":"esc"');
+  });
+
   it("retains read events until the control plane acknowledges them", async () => {
     const delivered: Array<{ jobId: string; eventId: string }> = [];
     manager = new ContainerManager({
@@ -200,7 +221,12 @@ describe("ContainerManager", () => {
       occurredAt: new Date().toISOString(),
       correlationId: IDS.execution,
       source: { component: "kairo-harness", instanceId: IDS.execution },
-      payload: { jobId: IDS.job },
+      payload: {
+        jobId: IDS.job,
+        executionId: IDS.execution,
+        organizationId: IDS.organization,
+        attempt: 1,
+      },
     };
 
     await writeFile(files.hostEvents, `${JSON.stringify(event)}\n${JSON.stringify(event)}\n`);
@@ -261,4 +287,119 @@ describe("ContainerManager", () => {
     expect(runtime.removeCalls).toContain(staleId);
     expect(runtime.createCalls).toHaveLength(1);
   });
+
+  it("exposes separated channels and brokers commands as toolUser", async () => {
+    const result = await manager.ensure(assignment(), IDS.worker, { allowCreate: true });
+    expect(result.kind).toBe("running");
+    if (result.kind !== "running") {
+      return;
+    }
+    const spec = runtime.createCalls[0];
+    expect(spec?.controlChannel?.containerPath).toBe("/kairo-control");
+    expect(spec?.outputChannel?.containerPath).toBe("/kairo-output");
+    expect(spec?.ipcChannel?.containerPath).toBe("/kairo-ipc");
+    expect(spec?.controlChannel?.hostPath).not.toContain(`${spec?.workspace.hostPath}/`);
+    expect(spec?.outputChannel?.hostPath).not.toContain(`${spec?.workspace.hostPath}/`);
+    expect(spec?.ipcChannel?.hostPath).not.toContain(`${spec?.workspace.hostPath}/`);
+    expect(spec?.environment.KAIRO_EXEC_SOCKET).toBe("/kairo-ipc/exec.sock");
+
+    const files = harnessFiles(result.workspacePath);
+    const response = await sendSocketJson(files.hostSocket, {
+      schemaVersion: "1.0.0",
+      requestId: "mgr-1",
+      argv: ["echo", "hi"],
+    });
+    expect(response).toMatchObject({ ok: true, requestId: "mgr-1" });
+    expect(runtime.execCalls).toHaveLength(1);
+    expect(runtime.execCalls[0]?.options.user).toBe("20002:20001");
+    expect(runtime.execCalls[0]?.options.user).not.toBe(spec?.user);
+    expect(runtime.execCalls[0]?.containerId).toBe(runtime.startCalls[0]);
+  });
+
+  it("closes the broker and removes channels even when container stop fails", async () => {
+    const result = await manager.ensure(assignment(), IDS.worker, { allowCreate: true });
+    const workspacePath = result.kind === "running" ? result.workspacePath : "";
+    const files = harnessFiles(workspacePath);
+    vi.spyOn(runtime, "stop").mockRejectedValueOnce(new Error("stop failed"));
+
+    const exit = await manager.stop(IDS.job, "cancelled", IDS.worker, { emit: false });
+
+    expect(exit?.reason).toBe("cancelled");
+    await expect(lstat(files.hostSocket)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(files.hostIpcDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(files.hostControlDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(files.hostOutputDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(workspacePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("closes the broker when its container disappears or launch fails", async () => {
+    const first = await manager.ensure(assignment(), IDS.worker, { allowCreate: true });
+    const firstPath = first.kind === "running" ? first.workspacePath : "";
+    runtime.containers.delete(runtime.startCalls[0] ?? "");
+
+    await expect(
+      manager.ensure(assignment({ status: "running" }), IDS.worker, { allowCreate: false }),
+    ).rejects.toMatchObject({ code: "CONTAINER_LOST" });
+    await expect(lstat(harnessFiles(firstPath).hostSocket)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    runtime.startError = new Error("start failed");
+    await expect(manager.ensure(assignment(), IDS.worker, { allowCreate: true })).rejects.toThrow(
+      "start failed",
+    );
+    const failedPath = runtime.createCalls[1]?.workspace.hostPath ?? "";
+    expect(failedPath).not.toBe("");
+    await expect(lstat(`${failedPath}.ipc`)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("starts a broker when adopting a running container and closes it on manager close", async () => {
+    const path = await workspace.create(IDS.job, 1);
+    runtime.installContainer(specFor(IDS.job, path, 1));
+
+    const result = await manager.ensure(assignment({ status: "running" }), IDS.worker, {
+      allowCreate: false,
+    });
+    expect(result).toMatchObject({ kind: "running", adopted: true });
+
+    const files = harnessFiles(path);
+    const response = await sendSocketJson(files.hostSocket, {
+      schemaVersion: "1.0.0",
+      requestId: "adopt-1",
+      argv: ["true"],
+    });
+    expect(response).toMatchObject({ ok: true, requestId: "adopt-1" });
+
+    await manager.close();
+    await expect(lstat(files.hostSocket)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(files.hostIpcDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
 });
+
+function sendSocketJson(
+  socketPath: string,
+  request: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ path: socketPath });
+    let data = "";
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("Timed out waiting for socket response"));
+    }, 5_000);
+    socket.on("connect", () => {
+      socket.end(`${JSON.stringify(request)}\n`);
+    });
+    socket.on("data", (chunk: Buffer) => {
+      data += chunk.toString("utf8");
+    });
+    socket.on("end", () => {
+      clearTimeout(timer);
+      resolve(JSON.parse(data.trim()) as Record<string, unknown>);
+    });
+    socket.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}

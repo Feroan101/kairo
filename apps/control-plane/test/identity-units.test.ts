@@ -65,6 +65,7 @@ describe("server configuration", () => {
       host: "127.0.0.1",
       port: 3000,
       sessionTtlSeconds: 604800,
+      webOrigin: "http://127.0.0.1:5173",
       logLevel: "info",
     });
   });

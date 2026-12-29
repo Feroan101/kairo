@@ -82,12 +82,18 @@ class OpenAIConfig(ProviderAdapterConfig):
 
 
 class OpenAIProvider(ModelProvider):
-    def __init__(self, config: OpenAIConfig, client: AsyncOpenAI | None = None) -> None:
+    def __init__(
+        self,
+        config: OpenAIConfig,
+        client: AsyncOpenAI | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
         self.config = config
         self._owns_client = client is None
         if client is None:
             client = AsyncOpenAI(
-                api_key=config.api_key(),
+                api_key=config.api_key(environ),
                 base_url=str(config.base_url) if config.base_url else None,
                 organization=config.organization,
                 timeout=config.timeout_seconds,

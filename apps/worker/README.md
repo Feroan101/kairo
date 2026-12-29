@@ -2,7 +2,7 @@
 
 The worker is a separate Node.js process that connects outbound to the control plane, claims durable jobs, and executes each job in an isolated, resource-limited container.
 
-The worker passes each assignment's normalized execution settings to the Python harness through a versioned input file inside the workspace. It tails the harness event file and forwards validated event envelopes to the control plane, then reports the terminal harness result when the container exits.
+The worker passes each assignment's normalized execution settings to the Python harness through a versioned input file on a dedicated read-only control mount (`/kairo-control`). The harness writes events and its terminal result to a separate writable output mount (`/kairo-output`); the worker tails and validates those files rather than parsing container stdout, and reports the terminal harness result when the container exits. Out-of-process tool commands run through a worker-owned execution broker on `/kairo-ipc/exec.sock` under a distinct non-root tool user.
 
 ## Running
 
@@ -31,10 +31,13 @@ Docker Engine uses `/var/run/docker.sock` by default. Remote Docker API connecti
 | `KAIRO_CONTROL_PLANE_URL` | `ws://127.0.0.1:3000/v1/workers/connect` | Control-plane WebSocket URL. |
 | `KAIRO_RUNTIME_SOCKET` | unset | Absolute Docker-compatible Unix socket path. Takes precedence over `DOCKER_HOST`. |
 | `DOCKER_HOST` | `/var/run/docker.sock` | Docker-compatible API endpoint. |
-| `KAIRO_RUNTIME_IMAGE` | `kairo-harness:local` | Execution image. |
-| `KAIRO_CONTAINER_COMMAND` | `["python","-m","kairo_harness"]` | JSON array command. The worker appends `--input`, `--events-file`, `--result-file`, and `--stream` flags. |
-| `KAIRO_ALLOW_CONTAINER_CREDENTIALS` | `false` | Opts the worker into receiving provider credentials over its authenticated control-plane connection. Credentials are injected as environment variables and never logged. |
-| `KAIRO_CONTAINER_USER` | current non-root uid:gid, or `10001:10001` when root | Numeric non-root `uid:gid`; root is rejected. |
+| `KAIRO_RUNTIME_IMAGE` | `kairo-harness:local` | Execution image. Must be allowed by `KAIRO_ALLOWED_RUNTIME_IMAGES`. |
+| `KAIRO_ALLOWED_RUNTIME_IMAGES` | configured image plus `kairo-harness-coding:local` | Comma-separated allowlist for compatible execution images. |
+| `KAIRO_CONTAINER_COMMAND` | `["python","-m","kairo_harness"]` | JSON array command. The worker appends `--input`, `--events-file`, `--commands-file`, `--result-file`, and `--interrupt-grace-seconds` flags, plus `--stream` when `streamResponses` is enabled. |
+| `KAIRO_CONTAINER_ENV` | `{}` | JSON object of extra non-secret environment variables injected into execution containers. Provider credentials (when enabled) override conflicting keys. |
+| `KAIRO_ALLOW_CONTAINER_CREDENTIALS` | `false` | Opts the worker into receiving provider credentials over its authenticated control-plane connection. Credentials are injected as environment variables for the harness process and never logged or passed to brokered commands. |
+| `KAIRO_CONTAINER_USER` | current non-root uid:gid, or `10001:10001` when root | Numeric non-root `uid:gid` for the harness process (`H`); root is rejected. A non-root worker must set this to its own uid and primary gid. |
+| `KAIRO_TOOL_USER` | `10001:<container gid>` (`10002` when container uid is `10001`) | Positive non-root `uid` for brokered tool processes (`T`). Must differ from the `KAIRO_CONTAINER_USER` uid; gid matches `KAIRO_CONTAINER_USER`. |
 | `KAIRO_WORKSPACE_ROOT` | `<tmpdir>/kairo-worker/workspaces` | Absolute managed workspace root. |
 | `KAIRO_CONTAINER_CPU_CORES` | `1` | CPU limit, `0.1` to `64`. |
 | `KAIRO_CONTAINER_MEMORY_BYTES` | `1073741824` | Memory limit, 16 MiB to 1 TiB. |
@@ -50,13 +53,13 @@ Docker Engine uses `/var/run/docker.sock` by default. Remote Docker API connecti
 | `KAIRO_WORKER_LABELS` | `{}` | JSON object of worker labels used for job capability matching. |
 | `KAIRO_LOG_LEVEL` | `info` | `fatal`, `error`, `warn`, `info`, `debug`, `trace`, or `silent`. |
 
-The worker refuses root users, privileged mode, non-`none` network policies, invalid resource limits, non-absolute workspace paths, and workspace paths outside the managed root.
+The worker refuses root users, tool users sharing the harness uid, non-matching container uids for non-root workers, privileged mode, non-`none` network policies, invalid resource limits, non-absolute workspace paths, and workspace paths outside the managed root.
 
 ## Container policy
 
 Each execution container is created with:
 
-- A bind mount from a per-job workspace directory to `/workspace`.
+- Bind mounts for the per-job workspace (`/workspace`), control channel (`/kairo-control`, read-only), harness output channel (`/kairo-output`, read-write), and broker IPC channel (`/kairo-ipc`, read-write).
 - The configured numeric non-root user and working directory `/workspace`.
 - `CapDrop: ["ALL"]`, no added capabilities, and `no-new-privileges`.
 - A read-only root filesystem and a size-limited `noexec,nosuid,nodev` tmpfs at `/tmp`.
@@ -66,7 +69,28 @@ Each execution container is created with:
 
 Containers are labeled with the job, execution, organization, agent, worker, attempt, and management schema version. The worker uses those labels to adopt containers after reconnection and to remove containers that are no longer assigned to it. An execution attempt mismatch replaces the stale container and workspace.
 
-Harness input is written to `/workspace/.kairo/execution.json`; events are appended to `/workspace/.kairo/events.jsonl`; the terminal result is written to `/workspace/.kairo/result.json`. The worker drains events before removing the container so the final events and result are not lost. Read events remain queued until the control plane acknowledges their persistence; unacknowledged events are resent with their original event IDs after a reconnect.
+### Harness channels and execution users
+
+Harness state lives in three sibling directories next to the per-job workspace (`<workspace>.control`, `<workspace>.control-out`, `<workspace>.ipc`), never inside `/workspace`:
+
+| Host directory | Container mount | Mode | Contents |
+| --- | --- | --- | --- |
+| `<workspace>.control` | `/kairo-control` (read-only) | `0o700` dir, `0o600` files owned by `H` | `execution.json` input, `commands.jsonl` worker commands |
+| `<workspace>.control-out` | `/kairo-output` (read-write) | `0o700` dir, `0o600` files owned by `H` | `events.jsonl` harness events, `result.json` atomic terminal result |
+| `<workspace>.ipc` | `/kairo-ipc` (read-write) | `0o700` dir owned by `H`; socket `0o600` owned by `H` | `exec.sock` broker socket (exported to harness as `KAIRO_EXEC_SOCKET`) |
+
+The worker writes `execution.json` and appends generation-interrupt commands to `commands.jsonl` on the host side using `O_NOFOLLOW` and symlink/mode checks. The worker only reads events from `<workspace>.control-out/events.jsonl` and the terminal result from `result.json` (bounded to 4 MiB each, with `O_NOFOLLOW` and non-group/world-accessible mode checks), never from container stdout or log tails. Container stdout/stderr is captured only as a bounded diagnostic tail. Read events remain queued until the control plane acknowledges their persistence; unacknowledged events are resent with their original event IDs after a reconnect.
+
+The harness (`H`) runs as `KAIRO_CONTAINER_USER`. The worker-owned broker accepts newline-delimited JSON requests on `exec.sock` (`schemaVersion: "1.0.0"`, `requestId`, `argv`, optional absolute `cwd` under `/workspace`, optional `timeoutSeconds` 1–600; max 64 connections and 16 concurrent execs by default) and runs them via the runtime `exec` API as `KAIRO_TOOL_USER` (`T`, a different non-root uid) inside a `timeout` wrapper with `cwd` confined to `/workspace`. Broker `exec` environments blank every inherited container environment key in `Config.Env` and populate only `PATH`, `HOME`, and allowlisted base keys (`PATH`, `HOME`, `LANG`, `LC_ALL`, `PYTHONUNBUFFERED`), so provider credentials and `KAIRO_EXEC_SOCKET` from `H` are never inherited by `T`.
+
+### Trust boundary and TCB
+
+- Same UID is not isolation: `KAIRO_TOOL_USER` must differ from `KAIRO_CONTAINER_USER`. As `T`, brokered commands cannot read or write `.control` or `.control-out`, cannot read `/proc` memory/environ/fds of `H`, cannot signal `H` or PID 1 (capabilities are dropped and `no-new-privileges` is set), and cannot connect to `exec.sock` (`0o600` in `H`-owned `0o700` directory).
+- `/workspace` is mode `0o2770` with shared group `KAIRO_CONTAINER_USER` gid so both `H` and `T` can use it. `/workspace` is therefore group-writable between `H` and `T` and is **not** a trust boundary; files in `/workspace` must be treated as untrusted data.
+- Event envelope schema validation and identity checks (`jobId`, `executionId`, `organizationId`, `attempt`) on events and results are defense-in-depth filters, not authentication: any process running as `H` (or able to write `H`'s files) can produce them. Provenance rests on keeping `H` separate from untrusted `T` code at the OS user level.
+- Python tool handlers registered **in-process** in the harness run inside `H` and remain inside the harness trust boundary (they can read `H` environment variables and write `H` output files). Only commands executed out-of-process through the broker (for example via the Python `sandboxed_command_tool` / `run_command` tool, which calls `SandboxedCommandRunner` against `/kairo-ipc/exec.sock` and never falls back to local execution) run as `T` under the separate-UID boundary. `T` still shares the container kernel, user namespace, network policy, and `/workspace` mount with `H`; this is process-user isolation within one container, not a second VM or container.
+
+The worker drains events before removing the container so the final events and result are not lost.
 
 On cancel, timeout, shutdown, natural exit, and orphan reconciliation, the worker stops and removes the container and cleans up its workspace. If a container cannot be removed, the workspace is retained rather than deleting data that may still be mounted.
 
@@ -92,23 +116,24 @@ KAIRO_TEST_RUNTIME_IMAGE=docker.io/library/python:3.13.13-slim-bookworm \
 pnpm --filter @kairo/worker test
 ```
 
-The integration suite verifies container creation, non-root execution, read-only root filesystem, capability and privilege restrictions, resource settings, output capture, exit status, and removal.
+The integration suite verifies container creation, non-root execution, read-only root filesystem, capability and privilege restrictions, resource settings, output capture, exit status, and removal. `test/harness-boundary.integration.test.ts` additionally runs a real multi-UID boundary test (using a stdlib Python stand-in harness on slim images, or `kairo_harness` on images with dependencies installed) covering `T` denial against `.control`, `.control-out`, `exec.sock`, `H` signals and `/proc`, forged stdout rejection, broker env scrubbing and timeouts, generation interrupt command round-trips, and terminal result ingestion.
 
 ## Current limitations
 
 - Only the `none` network policy is implemented, so external model providers are not reachable from execution containers yet.
-- Provider credentials are only delivered to workers that explicitly opt in with `KAIRO_ALLOW_CONTAINER_CREDENTIALS=true`.
-- Workspace disk usage is not quota-enforced by the container runtime. CPU, memory, PID, temporary filesystem, and duration limits are enforced.
+- Provider credentials are only delivered to workers that explicitly opt in with `KAIRO_ALLOW_CONTAINER_CREDENTIALS=true`. When enabled, they live in `H`'s environment for provider calls; in-process tool handlers share `H` and can read them, so untrusted commands must run out-of-process via the broker.
+- Workspace disk usage is not quota-enforced by the container runtime. CPU, memory, PID, temporary filesystem, and duration limits are enforced. Brokered `exec` processes inherit container resource limits via the container cgroup.
 - Each worker should use its own `KAIRO_WORKSPACE_ROOT` when multiple workers share a host, because orphan cleanup owns the managed root.
 - The worker treats the Docker-compatible runtime and the control plane as trusted infrastructure. It never accepts container configuration directly from an agent.
 
 ## Source layout
 
-- `src/config.ts` — environment validation and limits.
-- `src/runtime/` — runtime interface, Docker Engine API backend, security/resource validation.
-- `src/workspace.ts` — managed workspace creation, containment checks, and cleanup.
-- `src/harness.ts` — versioned harness input, event tailing, provider environment mapping, and result parsing.
-- `src/container-manager.ts` — container lifecycle, adoption, monitoring, timeout, event forwarding, and orphan cleanup.
+- `src/config.ts` — environment validation and limits (including `KAIRO_CONTAINER_USER` / `KAIRO_TOOL_USER`).
+- `src/runtime/` — runtime interface, Docker Engine API backend (including `exec` environment blanking and `exec` user selection), security/resource validation.
+- `src/workspace.ts` — managed workspace creation, permissions, channel/orphan cleanup, and containment checks.
+- `src/harness.ts` — separated channel setup, versioned harness input, command appends, event tailing with identity checks, provider environment mapping, and result parsing.
+- `src/tool-broker.ts` — Unix socket execution broker spawning inner commands as `KAIRO_TOOL_USER` with scrubbed environments and timeouts.
+- `src/container-manager.ts` — container lifecycle, broker lifecycle, adoption, monitoring, timeout, event forwarding, and orphan cleanup.
 - `src/transport.ts` — authenticated WebSocket transport with reconnect.
 - `src/agent.ts` — worker registration, heartbeats, claims, leases, cancellation, and status reporting.
 - `src/main.ts` — process entrypoint and signal handling.

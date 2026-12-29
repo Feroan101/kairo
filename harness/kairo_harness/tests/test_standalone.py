@@ -1,16 +1,23 @@
+import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
+from kairo_harness.cli import build_harness
 from kairo_harness.cli import main as cli_main
-from kairo_harness.config import ExecutionConfig
+from kairo_harness.config import ExecutionConfig, ModelConfig
 from kairo_harness.errors import ProviderError
 from kairo_harness.events import EventSink, EventType
 from kairo_harness.providers.mock import MockProvider
+from kairo_harness.providers.openai import OpenAIProvider
 from kairo_harness.providers.registry import ProviderRegistry
+from kairo_harness.sandbox import SandboxedCommandRunner, sandboxed_command_tool
 from kairo_harness.standalone import StandaloneHarness, StandaloneRunResult
 from kairo_harness.state import ExecutionStatus, TerminalReason
+from kairo_harness.tools import ToolRegistry
 from support import make_config, response
 
 
@@ -188,3 +195,75 @@ def test_standalone_config_accepts_explicit_execution_identity() -> None:
     config = make_config()
     assert isinstance(config, ExecutionConfig)
     assert config.correlation_id == config.execution_id
+
+
+def test_connection_scoped_provider_settings_do_not_reuse_primary_key() -> None:
+    fallback_id = uuid4()
+    env = {
+        "OPENAI_API_KEY": "sk-primary",
+        "KAIRO_OPENAI_BASE_URL": "https://primary.example.com",
+        f"KAIRO_PROVIDER_{fallback_id.hex.upper()}_API_KEY": "sk-fallback",
+        f"KAIRO_PROVIDER_{fallback_id.hex.upper()}_BASE_URL": "https://fallback.example.com",
+    }
+    registry = ProviderRegistry.from_connection("openai", fallback_id, env)
+    assert registry is not None
+    provider = registry.get("openai")
+    assert provider.config.api_key(env) == "sk-fallback"
+    assert str(provider.config.base_url) == "https://fallback.example.com/"
+
+    no_key_env = {
+        "OPENAI_API_KEY": "sk-primary",
+        f"KAIRO_PROVIDER_{fallback_id.hex.upper()}_BASE_URL": "https://fallback.example.com",
+    }
+    no_key_registry = ProviderRegistry.from_connection("openai", fallback_id, no_key_env)
+    assert no_key_registry is None
+
+
+def test_connection_scoped_provider_omits_unscoped_base_url_and_other_providers() -> None:
+    fallback_id = uuid4()
+    env = {
+        "OPENAI_API_KEY": "sk-primary",
+        "KAIRO_OPENAI_BASE_URL": "https://primary.example.com",
+        "ANTHROPIC_API_KEY": "sk-ant",
+        f"KAIRO_PROVIDER_{fallback_id.hex.upper()}_API_KEY": "sk-fallback",
+    }
+    registry = ProviderRegistry.from_connection("openai", fallback_id, env)
+    assert registry is not None
+    assert set(registry.names) == {"openai"}
+    provider = registry.get("openai")
+    assert provider.config.api_key(env) == "sk-fallback"
+    assert provider.config.base_url is None
+    asyncio.run(registry.aclose())
+
+
+def test_primary_model_uses_connection_scoped_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary_id = uuid4()
+    hex_id = primary_id.hex.upper()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-generic")
+    monkeypatch.setenv(f"KAIRO_PROVIDER_{hex_id}_API_KEY", "sk-scoped-primary")
+    monkeypatch.setenv(f"KAIRO_PROVIDER_{hex_id}_BASE_URL", "https://scoped.example.com/v1")
+    harness = StandaloneHarness(provider=MockProvider([response("done")]))
+    config = make_config(provider="openai", model="gpt-4o-mini").model_copy(
+        update={
+            "model": ModelConfig(
+                provider="openai",
+                model="gpt-4o-mini",
+                provider_connection_id=primary_id,
+                stream_responses=False,
+            )
+        }
+    )
+    selected = harness._select_provider(config, ToolRegistry().snapshot())
+    assert isinstance(selected, OpenAIProvider)
+    assert selected.config.api_key(os.environ) == "sk-scoped-primary"
+    assert str(selected.config.base_url) == "https://scoped.example.com/v1"
+    asyncio.run(harness.aclose())
+
+
+def test_build_harness_registers_provided_tools() -> None:
+    tool = sandboxed_command_tool(SandboxedCommandRunner("/tmp/nonexistent-kairo.sock"))
+    harness = build_harness(
+        argparse.Namespace(provider="mock", mock_response="done"),
+        tools=[tool],
+    )
+    assert harness._tools == (tool,)

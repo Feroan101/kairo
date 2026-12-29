@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from kairo_harness import cli
 
 
@@ -67,6 +69,50 @@ def test_cli_runs_from_versioned_input_and_writes_result(tmp_path: Path) -> None
     assert events[0]["type"] == "execution.started"
     assert events[-1]["type"] == "execution.completed"
     assert all(event["schemaVersion"] == "1.0.0" for event in events)
+    assert events_file.stat().st_mode & 0o777 == 0o600
+    assert result_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_cli_never_writes_event_envelopes_to_stdout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    input_file = tmp_path / "execution.json"
+    events_file = tmp_path / "events.jsonl"
+    result_file = tmp_path / "result.json"
+    input_file.write_text(json.dumps(execution_input()), encoding="utf-8")
+
+    exit_code = cli.main(
+        [
+            "--input",
+            str(input_file),
+            "--events-file",
+            str(events_file),
+            "--result-file",
+            str(result_file),
+            "--mock-response",
+            "stdout stays clean",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert "kairo-harness:" not in captured.out
+    assert "eventId" not in captured.out
+    assert "stdout stays clean" in captured.out
+    assert events_file.stat().st_mode & 0o777 == 0o600
+    assert result_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_cli_event_sink_refuses_symlink_targets(tmp_path: Path) -> None:
+    target = tmp_path / "outside.log"
+    target.write_text("untouched", encoding="utf-8")
+    link = tmp_path / "events.jsonl"
+    link.symlink_to(target)
+
+    with pytest.raises(OSError):
+        cli.JsonLinesEventSink(link)
+
+    assert target.read_text(encoding="utf-8") == "untouched"
 
 
 def test_cli_writes_a_failure_result_when_configuration_is_invalid(tmp_path: Path) -> None:
@@ -83,3 +129,4 @@ def test_cli_writes_a_failure_result_when_configuration_is_invalid(tmp_path: Pat
     result = json.loads(result_file.read_text(encoding="utf-8"))
     assert result["status"] == "failed"
     assert result["error"]["code"]
+    assert result_file.stat().st_mode & 0o777 == 0o600

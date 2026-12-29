@@ -5,9 +5,15 @@ import type {
 } from "@kairo/contracts";
 import type { WorkerConfig } from "./config.ts";
 import {
+  appendHarnessCommand,
+  CONTROL_CONTAINER_DIRECTORY,
+  HARNESS_EXEC_SOCKET_ENV,
+  type HarnessIdentity,
   harnessCommand,
-  harnessEnvironment,
+  harnessEnvironments,
   harnessFiles,
+  IPC_CONTAINER_DIRECTORY,
+  OUTPUT_CONTAINER_DIRECTORY,
   prepareHarnessExecution,
   readHarnessEvents,
   readHarnessResult,
@@ -20,6 +26,7 @@ import type {
   RuntimeContainerState,
 } from "./runtime/types.ts";
 import { validateManagedContainer } from "./runtime/validation.ts";
+import { ToolExecutionBroker } from "./tool-broker.ts";
 import type { WorkspaceManager } from "./workspace.ts";
 
 export interface ContainerLogger {
@@ -83,8 +90,11 @@ export interface ContainerManagerOptions {
     | "pollIntervalMs"
     | "outputTailBytes"
     | "runtimeImage"
+    | "allowedRuntimeImages"
     | "containerCommand"
+    | "containerEnvironment"
     | "containerUser"
+    | "toolUser"
     | "network"
     | "credentialInjection"
   >;
@@ -112,6 +122,31 @@ function startedAtMilliseconds(state: RuntimeContainerState, now: number): numbe
   return Number.isFinite(value) ? value : now;
 }
 
+function untrackedEntry(
+  jobId: string,
+  executionId: string,
+  workspacePath: string,
+  state: RuntimeContainerState,
+  workerId: string,
+): ManagedEntry {
+  return {
+    jobId,
+    organizationId: state.labels["kairo.organizationId"] ?? "unknown",
+    executionId,
+    agentId: state.labels["kairo.agentId"] ?? "unknown",
+    workerId,
+    attempt: Number(state.labels["kairo.attempt"] ?? "0"),
+    containerId: state.id,
+    workspacePath,
+    startedAtMs: startedAtMilliseconds(state, Date.now()),
+    deadlineTimer: setTimeout(() => undefined, 1),
+    stopping: true,
+    eventOffset: 0,
+    scanOffset: 0,
+    pendingEvents: new Map(),
+  };
+}
+
 export class ContainerManager {
   private readonly backend: RuntimeBackend;
   private readonly workspace: WorkspaceManager;
@@ -120,6 +155,7 @@ export class ContainerManager {
   private readonly onExit: ((exit: ContainerExit) => void) | undefined;
   private readonly onEvent: ((jobId: string, event: HarnessEventEnvelope) => void) | undefined;
   private readonly entries = new Map<string, ManagedEntry>();
+  private readonly brokers = new Map<ManagedEntry, ToolExecutionBroker>();
   private readonly pending = new Set<string>();
   private closed = false;
 
@@ -209,6 +245,13 @@ export class ContainerManager {
             workspacePath,
             startedAtMilliseconds(runningState, Date.now()),
           );
+          try {
+            await this.startBroker(entry, this.config.containerEnvironment);
+          } catch (error) {
+            await this.closeBroker(entry);
+            await this.forceRemove(state.id);
+            throw error;
+          }
           this.entries.set(assignment.jobId, entry);
           this.scheduleDeadline(entry);
           void this.monitor(entry);
@@ -232,6 +275,7 @@ export class ContainerManager {
       const workspacePath = await this.workspace.create(assignment.jobId, assignment.attempt);
       let state: RuntimeContainerState;
       let createdContainerId: string | undefined;
+      const entry = this.entry(assignment, workerId, "", workspacePath, Date.now());
       try {
         await prepareHarnessExecution({
           workspacePath,
@@ -239,11 +283,14 @@ export class ContainerManager {
           containerUser: this.config.containerUser,
         });
         const spec = this.buildSpec(assignment, workerId, workspacePath);
+        await this.startBroker(entry, spec.environment);
         state = await this.backend.create(spec);
+        entry.containerId = state.id;
         createdContainerId = state.id;
         await this.backend.start(state.id);
         state = await this.inspectOrThrow(state.id);
       } catch (error) {
+        await this.closeBroker(entry);
         if (createdContainerId) {
           await this.forceRemove(createdContainerId);
         }
@@ -251,13 +298,8 @@ export class ContainerManager {
         throw error;
       }
 
-      const entry = this.entry(
-        assignment,
-        workerId,
-        state.id,
-        workspacePath,
-        startedAtMilliseconds(state, Date.now()),
-      );
+      entry.containerId = state.id;
+      entry.startedAtMs = startedAtMilliseconds(state, Date.now());
       this.entries.set(assignment.jobId, entry);
       this.scheduleDeadline(entry);
       void this.monitor(entry);
@@ -289,22 +331,13 @@ export class ContainerManager {
     const state = await this.inspectOrThrow(existing.id);
     validateManagedContainer(state, jobId);
     const workspacePath = await this.workspacePathFromState(state);
-    const entry = {
+    const entry = untrackedEntry(
       jobId,
-      organizationId: state.labels["kairo.organizationId"] ?? "unknown",
-      executionId: state.labels["kairo.executionId"] ?? "unknown",
-      agentId: state.labels["kairo.agentId"] ?? "unknown",
-      workerId,
-      attempt: Number(state.labels["kairo.attempt"] ?? "0"),
-      containerId: state.id,
+      state.labels["kairo.executionId"] ?? "unknown",
       workspacePath,
-      startedAtMs: startedAtMilliseconds(state, Date.now()),
-      deadlineTimer: setTimeout(() => undefined, 1),
-      stopping: true,
-      eventOffset: 0,
-      scanOffset: 0,
-      pendingEvents: new Map(),
-    } satisfies ManagedEntry;
+      state,
+      workerId,
+    );
     clearTimeout(entry.deadlineTimer);
     return this.finish(entry, state, reason, options.emit);
   }
@@ -351,22 +384,13 @@ export class ContainerManager {
         const state = await this.inspectOrThrow(container.id);
         validateManagedContainer(state, jobId);
         const workspacePath = await this.workspacePathFromState(state);
-        const entry = {
+        const entry = untrackedEntry(
           jobId,
-          organizationId: state.labels["kairo.organizationId"] ?? "unknown",
-          executionId: state.labels["kairo.executionId"] ?? "unknown",
-          agentId: state.labels["kairo.agentId"] ?? "unknown",
-          workerId,
-          attempt: Number(state.labels["kairo.attempt"] ?? "0"),
-          containerId: state.id,
+          state.labels["kairo.executionId"] ?? "unknown",
           workspacePath,
-          startedAtMs: startedAtMilliseconds(state, Date.now()),
-          deadlineTimer: setTimeout(() => undefined, 1),
-          stopping: true,
-          eventOffset: 0,
-          scanOffset: 0,
-          pendingEvents: new Map(),
-        } satisfies ManagedEntry;
+          state,
+          workerId,
+        );
         clearTimeout(entry.deadlineTimer);
         await this.finish(entry, state, "orphan", false);
         removed += 1;
@@ -396,6 +420,9 @@ export class ContainerManager {
         await this.finish(entry, state, "shutdown", false);
       }),
     );
+    const remainingBrokers = [...this.brokers.values()];
+    this.brokers.clear();
+    await Promise.allSettled(remainingBrokers.map((broker) => broker.close()));
   }
 
   private buildSpec(
@@ -407,6 +434,28 @@ export class ContainerManager {
       MAX_TMPFS_BYTES,
       Math.max(1_048_576, Math.floor(this.config.memoryBytes / 8)),
     );
+    if (!this.config.allowedRuntimeImages.includes(this.config.runtimeImage)) {
+      throw new RuntimeError(
+        "INVALID_CONTAINER_SPEC",
+        "Runtime image is not allowed by worker configuration",
+      );
+    }
+    const providerCredentials =
+      assignment.providerCredentials && assignment.providerCredentials.length > 0
+        ? assignment.providerCredentials
+        : assignment.providerCredential
+          ? [assignment.providerCredential]
+          : [];
+    const providerEnvironment = harnessEnvironments(
+      providerCredentials,
+      this.config.credentialInjection,
+    );
+    const files = harnessFiles(workspacePath);
+    const environment: Record<string, string> = {
+      ...this.config.containerEnvironment,
+      ...providerEnvironment,
+      [HARNESS_EXEC_SOCKET_ENV]: files.containerSocket,
+    };
     return {
       jobId: assignment.jobId,
       organizationId: assignment.organizationId,
@@ -414,20 +463,25 @@ export class ContainerManager {
       agentId: assignment.agentId,
       workerId,
       image: this.config.runtimeImage,
-      command: harnessCommand(
-        this.config.containerCommand,
-        harnessFiles(workspacePath),
-        assignment,
-      ),
-      environment: harnessEnvironment(
-        assignment.providerCredential,
-        this.config.credentialInjection,
-      ),
+      command: harnessCommand(this.config.containerCommand, files, assignment),
+      environment,
       user: `${this.config.containerUser.uid}:${this.config.containerUser.gid}`,
       workspace: {
         hostPath: workspacePath,
         containerPath: WORKSPACE_DESTINATION,
         readOnly: false,
+      },
+      controlChannel: {
+        hostPath: files.hostControlDirectory,
+        containerPath: CONTROL_CONTAINER_DIRECTORY,
+      },
+      outputChannel: {
+        hostPath: files.hostOutputDirectory,
+        containerPath: OUTPUT_CONTAINER_DIRECTORY,
+      },
+      ipcChannel: {
+        hostPath: files.hostIpcDirectory,
+        containerPath: IPC_CONTAINER_DIRECTORY,
       },
       resources: {
         cpuCores: this.config.cpuCores,
@@ -475,6 +529,51 @@ export class ContainerManager {
     };
   }
 
+  private async startBroker(
+    entry: ManagedEntry,
+    baseEnvironment: Readonly<Record<string, string>>,
+  ): Promise<void> {
+    if (this.brokers.has(entry)) {
+      return;
+    }
+    const files = harnessFiles(entry.workspacePath);
+    const broker = new ToolExecutionBroker({
+      backend: this.backend,
+      logger: this.logger,
+      hostIpcDirectory: files.hostIpcDirectory,
+      hostSocket: files.hostSocket,
+      containerUser: this.config.containerUser,
+      toolUser: this.config.toolUser,
+      baseEnvironment,
+      getContainerId: () => (entry.containerId.length > 0 ? entry.containerId : undefined),
+      isStopping: () => entry.stopping || this.closed,
+    });
+    this.brokers.set(entry, broker);
+    try {
+      await broker.start();
+    } catch (error) {
+      this.brokers.delete(entry);
+      await broker.close();
+      throw error;
+    }
+  }
+
+  private async closeBroker(entry: ManagedEntry): Promise<void> {
+    const broker = this.brokers.get(entry);
+    if (!broker) {
+      return;
+    }
+    this.brokers.delete(entry);
+    try {
+      await broker.close();
+    } catch (error) {
+      this.logger.warn(
+        { err: error, jobId: entry.jobId },
+        "Failed to close tool execution broker cleanly",
+      );
+    }
+  }
+
   private scheduleDeadline(entry: ManagedEntry): void {
     clearTimeout(entry.deadlineTimer);
     const deadline = entry.startedAtMs + this.config.timeoutMs;
@@ -512,7 +611,7 @@ export class ContainerManager {
       } catch (error) {
         this.entries.delete(entry.jobId);
         clearTimeout(entry.deadlineTimer);
-        const state = {
+        const missingState = {
           id: entry.containerId,
           name: "",
           image: this.config.runtimeImage,
@@ -527,8 +626,7 @@ export class ContainerManager {
           labels: {},
           mounts: [],
         };
-        const exit = await this.finish(entry, state, "exited", true);
-        void exit;
+        await this.finish(entry, missingState, "exited", true);
         return;
       }
       if (state.running || state.status === "created") {
@@ -561,7 +659,9 @@ export class ContainerManager {
     reason: ContainerStopReason | "exited",
     emit: boolean,
   ): Promise<ContainerExit> {
+    entry.stopping = true;
     clearTimeout(entry.deadlineTimer);
+    await this.closeBroker(entry);
     let finalState = state;
     let stopped = true;
 
@@ -629,6 +729,44 @@ export class ContainerManager {
     return exit;
   }
 
+  async interruptGeneration(
+    jobId: string,
+    command: {
+      commandId: string;
+      requestedAt: string;
+      reason: string | null;
+    },
+  ): Promise<boolean> {
+    const entry = this.entries.get(jobId);
+    const workspacePath = entry?.workspacePath;
+    if (!workspacePath) {
+      return false;
+    }
+    const files = harnessFiles(workspacePath);
+    await appendHarnessCommand(files.hostCommands, {
+      schemaVersion: "1.0.0",
+      commandId: command.commandId,
+      type: "generation.interrupt",
+      jobId,
+      executionId: entry.executionId,
+      requestedAt: command.requestedAt,
+      reason: command.reason,
+    });
+    this.logger.info(
+      {
+        event: "container.generation_interrupt_requested",
+        jobId,
+        executionId: entry.executionId,
+        organizationId: entry.organizationId,
+        agentId: entry.agentId,
+        workerId: entry.workerId,
+        containerId: entry.containerId,
+      },
+      "container.generation_interrupt_requested",
+    );
+    return true;
+  }
+
   acknowledgeEvent(jobId: string, eventId: string): void {
     const entry = this.entries.get(jobId);
     if (!entry) {
@@ -651,12 +789,22 @@ export class ContainerManager {
   private async drainEvents(entry: ManagedEntry): Promise<void> {
     try {
       const files = harnessFiles(entry.workspacePath);
-      const batch = await readHarnessEvents(files.hostEvents, entry.scanOffset);
+      const expected: HarnessIdentity = {
+        jobId: entry.jobId,
+        executionId: entry.executionId,
+        organizationId: entry.organizationId,
+        attempt: entry.attempt,
+      };
+      const batch = await readHarnessEvents(
+        files.hostEvents,
+        entry.scanOffset,
+        entry.executionId === "unknown" ? undefined : expected,
+      );
       entry.scanOffset = batch.offset;
       if (batch.invalid > 0) {
         this.logger.warn(
           { jobId: entry.jobId, invalid: batch.invalid },
-          "Skipped malformed harness execution events",
+          "Skipped malformed or untrusted harness execution events",
         );
       }
       for (const record of batch.events) {
@@ -682,7 +830,10 @@ export class ContainerManager {
     entry: ManagedEntry,
   ): Promise<HarnessExecutionResult | undefined> {
     try {
-      return await readHarnessResult(harnessFiles(entry.workspacePath).hostResult);
+      return await readHarnessResult(
+        harnessFiles(entry.workspacePath).hostResult,
+        entry.executionId === "unknown" ? undefined : entry.executionId,
+      );
     } catch (error) {
       this.logger.warn(
         { err: error, jobId: entry.jobId },
@@ -737,6 +888,7 @@ export class ContainerManager {
       entry.stopping = true;
       this.entries.delete(entry.jobId);
       clearTimeout(entry.deadlineTimer);
+      await this.closeBroker(entry);
       try {
         await this.workspace.cleanup(entry.workspacePath);
       } catch (cleanupError) {

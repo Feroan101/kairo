@@ -53,6 +53,13 @@ from kairo_harness.providers import (
     ProviderRegistry,
     ProviderSettings,
 )
+from kairo_harness.sandbox import (
+    SandboxedCommandRunner,
+    SandboxExecError,
+    SandboxExecResult,
+    sandboxed_command_tool,
+    sandboxed_command_tools,
+)
 from kairo_harness.standalone import StandaloneHarness, StandaloneRunResult
 from kairo_harness.state import ExecutionResult, ExecutionState, ExecutionStatus
 from kairo_harness.tools import RegistryToolExecutor, Tool, ToolRegistry, ToolRegistrySnapshot
@@ -100,6 +107,11 @@ __all__ = [
     "RecoveryAction",
     "RecoveryInfo",
     "RegistryToolExecutor",
+    "SandboxExecError",
+    "SandboxExecResult",
+    "SandboxedCommandRunner",
+    "sandboxed_command_tool",
+    "sandboxed_command_tools",
     "SharedTeamMemory",
     "StandaloneHarness",
     "StandaloneRunResult",

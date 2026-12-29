@@ -14,6 +14,7 @@ import {
   ExecutionListResponseSchema,
   ExecutionParamsSchema,
   ExecutionSchema,
+  InterruptExecutionBodySchema,
 } from "./schemas.ts";
 import {
   createExecution,
@@ -21,6 +22,7 @@ import {
   getExecution,
   listExecutions,
   requestExecutionCancellation,
+  requestGenerationInterrupt,
 } from "./service.ts";
 
 export interface ExecutionRouteOptions {
@@ -72,6 +74,7 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
         organizationId: request.params.organizationId,
         requestedByUserId: context.userId,
         agentId: request.body.agentId,
+        manual: request.body.manual,
         task: request.body.task,
         correlationId: request.body.correlationId,
         requiredCapabilities: request.body.requiredCapabilities,
@@ -217,6 +220,46 @@ export const executionRoutes: FastifyPluginAsyncTypebox<ExecutionRouteOptions> =
         throw notFound("Execution not found");
       }
       await manager.notifyExecutionCancellation(
+        request.params.organizationId,
+        request.params.executionId,
+      );
+      return executionResponse(execution);
+    },
+  );
+
+  app.post(
+    "/v1/organizations/:organizationId/executions/:executionId/interrupt",
+    {
+      preHandler: createOrganizationRoleHook(database, "member"),
+      schema: {
+        tags: ["Executions"],
+        summary: "Interrupt the active generation for an execution",
+        operationId: "interruptExecutionGeneration",
+        params: ExecutionParamsSchema,
+        body: InterruptExecutionBodySchema,
+        response: {
+          200: ExecutionSchema,
+          400: ErrorResponseSchema,
+          401: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+          409: ErrorResponseSchema,
+          500: ErrorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      const context = getAuthenticationContext(request);
+      const execution = await requestGenerationInterrupt(database, {
+        organizationId: request.params.organizationId,
+        executionId: request.params.executionId,
+        actorUserId: context.userId,
+        reason: request.body.reason,
+      });
+      if (!execution) {
+        throw notFound("Execution not found");
+      }
+      await manager.notifyGenerationInterrupt(
         request.params.organizationId,
         request.params.executionId,
       );

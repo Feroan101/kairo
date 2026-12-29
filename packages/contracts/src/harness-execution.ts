@@ -12,6 +12,7 @@ export const HarnessModelSchema = Type.Object(
   {
     provider: Type.String({ minLength: 1, maxLength: 64, pattern: PROVIDER_PATTERN }),
     model: Type.String({ minLength: 1, maxLength: 200, pattern: MODEL_PATTERN }),
+    providerConnectionId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
     temperature: Type.Optional(Type.Number({ minimum: 0, maximum: 2 })),
     maxTokens: Type.Optional(Type.Integer({ minimum: 1, maximum: 100000 })),
     timeoutSeconds: Type.Number({ minimum: 0.001, maximum: 300 }),
@@ -28,6 +29,7 @@ export const HarnessExecutionPolicySchema = Type.Object(
     maxModelRequests: Type.Integer({ minimum: 1, maximum: 100 }),
     maxToolCalls: Type.Integer({ minimum: 0, maximum: 100 }),
     timeoutSeconds: Type.Number({ minimum: 1, maximum: 3600 }),
+    generationInterruptGraceSeconds: Type.Optional(Type.Number({ minimum: 0, maximum: 10 })),
   },
   { additionalProperties: false, description: "Execution limits enforced by the harness." },
 );
@@ -38,6 +40,7 @@ export const HarnessExecutionSpecSchema = Type.Object(
   {
     systemInstructions: Type.Union([Type.String({ maxLength: 8000 }), Type.Null()]),
     model: HarnessModelSchema,
+    fallbackModels: Type.Optional(Type.Array(HarnessModelSchema, { maxItems: 8 })),
     grantedPermissions: Type.Array(
       Type.String({ minLength: 1, maxLength: 128, pattern: PERMISSION_PATTERN }),
       { maxItems: 128 },
@@ -99,6 +102,7 @@ export const HarnessProviderCredentialSchema = Type.Object(
       Type.Literal("ollama"),
       Type.Literal("openai"),
     ]),
+    providerConnectionId: Type.Optional(Type.String({ pattern: UUID_PATTERN })),
     apiKey: Type.Optional(Type.String({ minLength: 1, maxLength: 10_000 })),
     baseUrl: Type.Optional(Type.String({ minLength: 1, maxLength: 2_048 })),
   },
@@ -109,6 +113,44 @@ export const HarnessProviderCredentialSchema = Type.Object(
 );
 
 export type HarnessProviderCredential = Static<typeof HarnessProviderCredentialSchema>;
+
+export const HarnessGenerationInterruptCommandSchema = Type.Object(
+  {
+    schemaVersion: Type.Literal(HARNESS_EXECUTION_SCHEMA_VERSION),
+    commandId: Type.String({ minLength: 1, maxLength: 200 }),
+    type: Type.Literal("generation.interrupt"),
+    jobId: Type.String({ pattern: UUID_PATTERN }),
+    executionId: Type.String({ pattern: UUID_PATTERN }),
+    requestedAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+    reason: Type.Union([Type.String({ maxLength: 500 }), Type.Null()]),
+  },
+  { additionalProperties: false, description: "Durable control command consumed by the harness." },
+);
+
+export type HarnessGenerationInterruptCommand = Static<
+  typeof HarnessGenerationInterruptCommandSchema
+>;
+
+export const HarnessGenerationResumeCommandSchema = Type.Object(
+  {
+    schemaVersion: Type.Literal(HARNESS_EXECUTION_SCHEMA_VERSION),
+    commandId: Type.String({ minLength: 1, maxLength: 200 }),
+    type: Type.Literal("generation.resume"),
+    jobId: Type.String({ pattern: UUID_PATTERN }),
+    executionId: Type.String({ pattern: UUID_PATTERN }),
+    requestedAt: Type.String({ pattern: TIMESTAMP_PATTERN }),
+  },
+  { additionalProperties: false, description: "Durable resume command consumed by the harness." },
+);
+
+export type HarnessGenerationResumeCommand = Static<typeof HarnessGenerationResumeCommandSchema>;
+
+export const HarnessCommandSchema = Type.Union([
+  HarnessGenerationInterruptCommandSchema,
+  HarnessGenerationResumeCommandSchema,
+]);
+
+export type HarnessCommand = Static<typeof HarnessCommandSchema>;
 
 export const HarnessExecutionResultSchema = Type.Object(
   {
