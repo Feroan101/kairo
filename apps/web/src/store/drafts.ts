@@ -6,12 +6,14 @@ interface DraftState {
   drafts: Draft[];
   save: (task: string) => void;
   remove: (id: string) => void;
+  restore: (draft: Draft) => void;
 }
 
 const key = "kairo.drafts";
 function load(): Draft[] {
   try {
-    return JSON.parse(localStorage.getItem(key) ?? "[]") as Draft[];
+    const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+    return Array.isArray(parsed) ? (parsed as Draft[]) : [];
   } catch {
     return [];
   }
@@ -41,6 +43,14 @@ export const useDrafts = create<DraftState>((set, get) => ({
   },
   remove: (id) => {
     const next = get().drafts.filter((d) => d.id !== id);
+    persist(next);
+    set({ drafts: next });
+  },
+  restore: (draft) => {
+    if (!draft || typeof draft.id !== "string" || typeof draft.task !== "string") return;
+    const next = [draft, ...get().drafts.filter((d) => d.id !== draft.id && d.task !== draft.task)]
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 30);
     persist(next);
     set({ drafts: next });
   },

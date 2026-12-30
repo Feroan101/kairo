@@ -138,7 +138,7 @@ export function AgentsPage() {
         <Panel className="p-5">
           <div className="mb-4 flex items-center justify-between">
             <div className="text-sm font-medium">Existing agents</div>
-            <Link to={`/orgs/${orgId}/workspace`} className="text-xs text-accent">
+            <Link to={`/orgs/${orgId}/new`} className="text-xs text-accent">
               New task →
             </Link>
           </div>

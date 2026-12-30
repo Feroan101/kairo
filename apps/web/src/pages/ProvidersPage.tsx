@@ -53,7 +53,7 @@ export function ProvidersPage() {
   });
   const discover = useMutation({
     mutationFn: (providerId: string) =>
-      api(`/v1/organizations/${orgId}/providers/${providerId}/models/discover`, {
+      api(`/v1/organizations/${orgId}/providers/${providerId}/discover`, {
         method: "POST",
         token,
       }),

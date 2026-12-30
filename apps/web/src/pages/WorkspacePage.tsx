@@ -88,7 +88,7 @@ function capabilityLabels(model?: ProviderModel | null): string[] {
   return result;
 }
 
-export function WorkspacePage() {
+export function WorkspacePage({ embedded = false }: { embedded?: boolean }) {
   const { orgId = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const token = useAuth((s) => s.token);
@@ -128,6 +128,17 @@ export function WorkspacePage() {
     const draft = drafts.find((d) => d.id === draftId);
     if (draft) setTask(draft.task);
   }, [draftId, drafts]);
+
+  const agentParam = searchParams.get("agent");
+  useEffect(() => {
+    if (!agentParam) return;
+    const agent = agentList.find((a) => a.id === agentParam);
+    if (agent) {
+      setManual((m) =>
+        m.enabled && m.agentId === agent.id ? m : { ...m, enabled: true, agentId: agent.id },
+      );
+    }
+  }, [agentParam, agentList]);
 
   const routeBody = useMemo<TaskRouteBody>(
     () => ({
@@ -284,37 +295,48 @@ export function WorkspacePage() {
     });
 
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col gap-8">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-3">
-          <div className="inline-flex items-center gap-2 rounded-full border border-line bg-panel/50 px-3 py-1 text-xs text-muted">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Ready
+    <div
+      className={
+        embedded
+          ? "mx-auto flex w-full max-w-5xl flex-col gap-5"
+          : "mx-auto flex w-full max-w-5xl flex-col gap-8"
+      }
+    >
+      {!embedded && (
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-3">
+            <div className="inline-flex items-center gap-2 rounded-full border border-line bg-panel/50 px-3 py-1 text-xs text-muted">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Ready
+            </div>
+            <h1 className="max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">
+              What are we working on?
+            </h1>
+            <p className="max-w-2xl text-base leading-7 text-muted">
+              Describe anything you want to research, create, analyse, or build.
+            </p>
           </div>
-          <h1 className="max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">
-            What are we working on?
-          </h1>
-          <p className="max-w-2xl text-base leading-7 text-muted">
-            Describe anything you want to research, create, analyse, or build.
-          </p>
+          {drafts.length > 0 && (
+            <button
+              type="button"
+              className="flex items-center gap-2 rounded-lg border border-line bg-panel/40 px-3 py-2 text-xs text-muted hover:text-text"
+              onClick={() => nav(`/orgs/${orgId}/new?tab=drafts`)}
+            >
+              <Bookmark size={14} /> {drafts.length} saved {drafts.length === 1 ? "task" : "tasks"}
+            </button>
+          )}
         </div>
-        {drafts.length > 0 && (
-          <button
-            type="button"
-            className="flex items-center gap-2 rounded-lg border border-line bg-panel/40 px-3 py-2 text-xs text-muted hover:text-text"
-            onClick={() => nav(`/orgs/${orgId}/drafts`)}
-          >
-            <Bookmark size={14} /> {drafts.length} saved {drafts.length === 1 ? "task" : "tasks"}
-          </button>
-        )}
-      </div>
+      )}
 
-      <Panel className="overflow-hidden border-line/80 bg-panel/70 shadow-[0_20px_80px_-60px_rgba(125,211,167,0.45)]">
+      <Panel className="overflow-hidden border-line bg-surface">
         <TextArea
           value={task}
           onChange={(e) => setTask(e.target.value)}
-          rows={6}
+          rows={embedded ? 5 : 6}
+          maxLength={10000}
+          aria-label="Task description"
+          data-task-composer=""
           placeholder="Describe your task. Kairo will choose the right agent and model..."
-          className="min-h-[180px] resize-y border-0 bg-transparent px-5 py-5 text-base leading-7 text-text placeholder:text-muted/60 focus:border-0"
+          className="min-h-[160px] resize-y border-0 bg-transparent px-5 py-5 text-base leading-7 text-text placeholder:text-muted focus:border-0"
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canStart) {
               e.preventDefault();
@@ -374,7 +396,10 @@ export function WorkspacePage() {
       </Panel>
 
       <Panel className="overflow-hidden">
-        <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div
+          data-tour="route-trace"
+          className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between"
+        >
           <div className="min-w-0 space-y-2">
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <Sparkles size={15} className="text-accent" />

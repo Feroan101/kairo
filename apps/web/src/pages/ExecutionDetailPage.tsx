@@ -329,7 +329,7 @@ export function ExecutionDetailPage() {
     if (!e) return;
     saveDraft(e.task);
     const id = useDrafts.getState().drafts.find((d) => d.task.trim() === e.task.trim())?.id;
-    nav(`/orgs/${orgId}/workspace${id ? `?draft=${encodeURIComponent(id)}` : ""}`);
+    nav(`/orgs/${orgId}/new${id ? `?draft=${encodeURIComponent(id)}` : ""}`);
   }
 
   return (
