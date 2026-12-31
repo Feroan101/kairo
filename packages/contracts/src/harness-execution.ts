@@ -7,6 +7,7 @@ const UUID_PATTERN =
 const PROVIDER_PATTERN = "^[a-z][a-z0-9_.-]{0,63}$";
 const MODEL_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$";
 const PERMISSION_PATTERN = "^[a-z][a-z0-9_.:-]{0,127}$";
+const TOOL_NAME_PATTERN = "^[A-Za-z][A-Za-z0-9_.-]{0,63}$";
 
 export const HarnessModelSchema = Type.Object(
   {
@@ -36,11 +37,26 @@ export const HarnessExecutionPolicySchema = Type.Object(
 
 export type HarnessExecutionPolicy = Static<typeof HarnessExecutionPolicySchema>;
 
+export const HarnessToolPermissionSchema = Type.Object(
+  {
+    name: Type.String({ minLength: 1, maxLength: 64, pattern: TOOL_NAME_PATTERN }),
+    allowed: Type.Boolean(),
+    permissions: Type.Array(
+      Type.String({ minLength: 1, maxLength: 128, pattern: PERMISSION_PATTERN }),
+      { maxItems: 128 },
+    ),
+  },
+  { additionalProperties: false, description: "Per-tool permission policy for an execution." },
+);
+
+export type HarnessToolPermission = Static<typeof HarnessToolPermissionSchema>;
+
 export const HarnessExecutionSpecSchema = Type.Object(
   {
     systemInstructions: Type.Union([Type.String({ maxLength: 8000 }), Type.Null()]),
     model: HarnessModelSchema,
     fallbackModels: Type.Optional(Type.Array(HarnessModelSchema, { maxItems: 8 })),
+    tools: Type.Optional(Type.Array(HarnessToolPermissionSchema, { maxItems: 64 })),
     grantedPermissions: Type.Array(
       Type.String({ minLength: 1, maxLength: 128, pattern: PERMISSION_PATTERN }),
       { maxItems: 128 },

@@ -1,69 +1,426 @@
+@import "./styles/tokens.css";
+@import "react-grid-layout/css/styles.css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  color-scheme: dark;
-}
 html {
   min-height: 100%;
+  scroll-padding-block: 80px;
+  -webkit-tap-highlight-color: transparent;
 }
+
 body {
   margin: 0;
-  min-height: 100vh;
-  font-family:
-    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background: #0b0f14;
-  color: #e6edf3;
+  min-height: 100dvh;
+  font-family: "Geist Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  background-color: rgb(var(--c-bg));
+  color: rgb(var(--c-text));
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
+
 * {
   box-sizing: border-box;
 }
+
 a {
   color: inherit;
   text-decoration: none;
 }
+
 input,
 select,
 textarea,
 button {
   font: inherit;
 }
+
 button,
 a,
-input,
-select,
-textarea {
-  outline: none;
+label,
+select {
+  touch-action: manipulation;
 }
-button:focus-visible,
-a:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
-  box-shadow: 0 0 0 2px rgba(125, 211, 167, 0.35);
+
+:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+  scroll-margin-block: 80px;
 }
+
+[id] {
+  scroll-margin-block: 80px;
+}
+
 ::selection {
-  background: rgba(125, 211, 167, 0.25);
-  color: #f2fff9;
+  background: var(--accent-soft);
+  color: rgb(var(--c-text));
 }
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
+
 ::-webkit-scrollbar-track {
-  background: #0b0f14;
+  background: rgb(var(--c-bg));
 }
+
 ::-webkit-scrollbar-thumb {
-  background: #263241;
-  border: 2px solid #0b0f14;
-  border-radius: 999px;
+  background: rgb(var(--c-border-strong));
+  border: 2px solid rgb(var(--c-bg));
+  border-radius: 2px;
 }
-::-webkit-scrollbar-thumb:hover {
-  background: #35455a;
-}
+
 pre {
   scrollbar-width: thin;
-  scrollbar-color: #263241 #0b0f14;
+  scrollbar-color: rgb(var(--c-border-strong)) rgb(var(--c-bg));
+}
+
+.glass {
+  background: var(--glass-bg);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  border: 1px solid rgb(var(--c-border-strong));
+  box-shadow: var(--shadow-float);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass {
+    background: rgb(var(--c-elevated));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass {
+    background: rgb(var(--c-elevated));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+.skip-link {
+  position: fixed;
+  left: 12px;
+  top: 12px;
+  z-index: 100;
+  transform: translateY(-240%);
+  background: var(--accent-fill);
+  color: var(--accent-fg);
+  padding: 8px 12px;
+  border-radius: 2px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 600;
+}
+
+.skip-link:focus {
+  transform: translateY(0);
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+
+dialog.kairo-dialog {
+  margin: auto;
+  width: calc(100vw - 32px);
+  max-width: 560px;
+  max-height: min(80dvh, 720px);
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: rgb(var(--c-elevated));
+  color: rgb(var(--c-text));
+  border: 1px solid rgb(var(--c-border-strong));
+  border-radius: 4px;
+  box-shadow: var(--shadow-float);
+}
+
+dialog.kairo-dialog::backdrop,
+dialog.kairo-drawer::backdrop,
+dialog.kairo-sheet::backdrop {
+  background: var(--overlay-backdrop);
+}
+
+dialog.kairo-palette {
+  margin: 12dvh auto auto;
+  width: calc(100vw - 32px);
+  max-width: 600px;
+  max-height: min(70dvh, 640px);
+  padding: 0;
+  overflow: hidden;
+  background: var(--glass-bg);
+  color: rgb(var(--c-text));
+  border: 1px solid rgb(var(--c-border-strong));
+  border-radius: 4px;
+  box-shadow: var(--shadow-float);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  dialog.kairo-palette {
+    background: rgb(var(--c-elevated));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  dialog.kairo-palette {
+    background: rgb(var(--c-elevated));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+dialog.kairo-palette::backdrop {
+  background: transparent;
+}
+
+dialog.kairo-drawer {
+  position: fixed;
+  inset: 0 auto 0 0;
+  margin: 0;
+  width: 280px;
+  max-width: 85vw;
+  height: 100dvh;
+  max-height: none;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgb(var(--c-surface));
+  color: rgb(var(--c-text));
+  border: 0;
+  border-right: 1px solid rgb(var(--c-border));
+  border-radius: 0;
+}
+
+dialog.kairo-sheet {
+  position: fixed;
+  inset: auto 0 0 0;
+  margin: 0 auto;
+  width: 100%;
+  max-width: 560px;
+  max-height: 85dvh;
+  padding: 0 0 calc(12px + env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgb(var(--c-surface));
+  color: rgb(var(--c-text));
+  border: 1px solid rgb(var(--c-border-strong));
+  border-bottom: 0;
+  border-radius: 4px 4px 0 0;
+  box-shadow: var(--shadow-float);
+}
+
+.kairo-skeleton {
+  background: rgb(var(--c-surface-2));
+  border-radius: 2px;
+  animation: kairo-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes kairo-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .kbd-hint {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  :root input,
+  :root select,
+  :root textarea {
+    font-size: 16px;
+  }
+
+  :root button,
+  :root select,
+  :root .kairo-touch {
+    min-height: 44px;
+  }
+
+  :root .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    scroll-behavior: auto;
+  }
+
+  :root *,
+  :root *::before,
+  :root *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+  }
+}
+
+.kairo-grid .react-grid-item {
+  transition-property: transform, width, height;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.kairo-grid .react-grid-item.resizing,
+.kairo-grid .react-grid-item.react-draggable-dragging {
+  transition: none;
+}
+
+.kairo-grid .react-grid-item.react-draggable-dragging {
+  z-index: 30;
+}
+
+.kairo-grid .react-grid-item.react-grid-placeholder {
+  background-color: rgb(var(--c-accent-soft));
+  border: 1px dashed var(--accent-ink);
+  border-radius: 4px;
+  opacity: 1;
+}
+
+.kairo-grid[data-editing="true"] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.kairo-grid[data-editing="true"] .react-grid-item > section {
+  border-color: rgb(var(--c-border-strong));
+}
+
+.kairo-drag-handle {
+  cursor: grab;
+  touch-action: none;
+}
+
+.kairo-drag-handle:active {
+  cursor: grabbing;
+}
+
+.kairo-drag-handle svg {
+  pointer-events: none;
+}
+
+.kairo-grid .react-grid-item > .react-resizable-handle {
+  display: none;
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle {
+  display: block;
+  opacity: 1;
+  width: 26px;
+  height: 26px;
+  margin: 0;
+  transform: none;
+  background: transparent;
+  background-image: none;
+  z-index: 20;
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle::after {
+  display: none;
+  content: none;
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle-se {
+  left: auto;
+  right: 4px;
+  top: auto;
+  bottom: 4px;
+  z-index: 22;
+  cursor: se-resize;
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle-se::before {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 10px;
+  height: 10px;
+  border-right: 2px solid var(--accent-ink);
+  border-bottom: 2px solid var(--accent-ink);
+  border-radius: 0 0 2px 0;
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle-s {
+  left: 50%;
+  right: auto;
+  top: auto;
+  bottom: 2px;
+  width: 28px;
+  height: 18px;
+  transform: translateX(-50%);
+  cursor: ns-resize;
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle-s::before {
+  content: "";
+  position: absolute;
+  left: 7px;
+  bottom: 6px;
+  width: 14px;
+  height: 2px;
+  background: var(--accent-ink);
+  box-shadow: 0 4px 0 var(--accent-ink);
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle-e {
+  left: auto;
+  right: 2px;
+  top: 50%;
+  bottom: auto;
+  width: 18px;
+  height: 28px;
+  transform: translateY(-50%);
+  cursor: ew-resize;
+}
+
+.kairo-grid[data-editing="true"]
+  .react-grid-item:not(.react-resizable-hide)
+  > .react-resizable-handle-e::before {
+  content: "";
+  position: absolute;
+  right: 6px;
+  top: 7px;
+  width: 2px;
+  height: 14px;
+  background: var(--accent-ink);
+  box-shadow: -4px 0 0 var(--accent-ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root .kairo-grid .react-grid-item {
+    transition: none;
+  }
 }

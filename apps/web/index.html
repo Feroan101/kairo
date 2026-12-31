@@ -1,17 +1,61 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="obsidian" data-accent="teal">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0b0f14" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#08090A" />
     <meta
       name="description"
       content="Kairo is a cloud-native platform for building, running, and managing AI agents."
     />
-    <title>Kairo · Agent Workspace</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23111214'/%3E%3Cpath d='M10 7v18M23 7L12 16l11 9' stroke='%235EEAD4' stroke-width='3.2' fill='none' stroke-linecap='square' stroke-linejoin='miter'/%3E%3C/svg%3E"
+    />
+    <title>Kairo — Agent workbench</title>
+    <script>
+      (() => {
+        var theme = "obsidian";
+        var accent = "teal";
+        var raw;
+        var parsed;
+        var root;
+        var meta;
+        var accents = ["red", "blue", "green", "yellow", "orange", "purple", "pink", "teal", "neutral"];
+        try {
+          raw = localStorage.getItem("kairo.appearance.v1");
+          if (raw) {
+            parsed = JSON.parse(raw);
+            if (parsed && (parsed.theme === "obsidian" || parsed.theme === "marble")) {
+              theme = parsed.theme;
+            }
+            if (parsed && accents.indexOf(parsed.accent) !== -1) {
+              accent = parsed.accent;
+            }
+          }
+        } catch {
+          // Keep defaults when storage is unavailable.
+        }
+        root = document.documentElement;
+        root.dataset.theme = theme;
+        root.dataset.accent = accent;
+        root.style.colorScheme = theme === "marble" ? "light" : "dark";
+        meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", theme === "marble" ? "#F5F4F0" : "#08090A");
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <p style="padding: 24px; font-family: system-ui, sans-serif">
+        Kairo needs JavaScript enabled to run the workbench.
+      </p>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

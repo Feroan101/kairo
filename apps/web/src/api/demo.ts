@@ -2,9 +2,14 @@ import type {
   Agent,
   Execution,
   ExecutionEvent,
+  ExecutionPlan,
+  Job,
+  JobStatus,
   Organization,
   ProviderConnection,
+  ProviderDiscoveryResult,
   ProviderModel,
+  ProviderValidationResult,
   TaskRouteCandidate,
   TaskRouteResult,
   User,
@@ -126,6 +131,8 @@ function seed(): DemoState {
         systemInstructions: "Work only inside the provided workspace. Verify changes with tests.",
         capabilities: ["tool-calls", "coding", "long-context"],
         modelSettings: { temperature: 0.2, maxTokens: 8192, streamResponses: true },
+        tools: [{ name: "run_command", allowed: true, permissions: ["command.execute"] }],
+        grantedPermissions: ["command.execute"],
         executionPolicy: {
           maxIterations: 24,
           maxModelRequests: 24,
@@ -642,10 +649,15 @@ function resolveRoute(
     ? (state.agents.find((a) => a.id === manualAgentId) ?? null)
     : ([...state.agents].sort((a, b) => scoreAgent(b, kind) - scoreAgent(a, kind))[0] ?? null);
   const selectedConfig = selected ? record(selected.configuration) : {};
+  const manualConnectionId = string(manual?.providerConnectionId);
   const provider = string(manual?.provider, string(selectedConfig.modelProvider)) || null;
   const model = string(manual?.model, string(selectedConfig.model)) || null;
   const connection =
-    state.providers.find((p) => p.status === "active" && p.type === provider) ?? null;
+    (manualConnectionId
+      ? state.providers.find((p) => p.id === manualConnectionId && p.status === "active")
+      : undefined) ??
+    state.providers.find((p) => p.status === "active" && p.type === provider) ??
+    null;
   const discovered =
     state.models.find(
       (m) => m.modelId === model && m.providerConnectionId === connection?.id && m.available,
@@ -797,6 +809,136 @@ function resolveRoute(
     compatible: warnings.length === 0 && (primary?.incompatibilities.length ?? 0) === 0,
     warnings: [...warnings, ...(primary?.incompatibilities ?? [])],
   };
+}
+
+function stableUuid(seedValue: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const hex: string[] = [];
+  for (let i = 0; i < seedValue.length; i += 1) {
+    const code = seedValue.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+    hex.push(h1.toString(16).padStart(8, "0"), h2.toString(16).padStart(8, "0"));
+  }
+  const raw = hex.join("").slice(0, 32).split("");
+  raw[12] = "4";
+  raw[16] = ((Number.parseInt(raw[16] ?? "8", 16) & 0x3) | 0x8).toString(16);
+  const s = raw.join("");
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20, 32)}`;
+}
+
+function jobStatusFor(status: Execution["status"]): JobStatus {
+  switch (status) {
+    case "queued":
+    case "analysing":
+    case "routing":
+      return "queued";
+    case "starting":
+      return "accepted";
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    default:
+      return "running";
+  }
+}
+
+function deriveJobs(state: DemoState): Job[] {
+  const onlineWorker = state.workers.find((w) => w.status === "online") ?? null;
+  return [...state.executions]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .map((execution) => {
+      const status = jobStatusFor(execution.status);
+      const leased = status !== "queued";
+      return {
+        id: stableUuid(`job:${execution.id}`),
+        organizationId: execution.organizationId,
+        executionId: execution.id,
+        agentId: execution.agentId,
+        status,
+        requiredCapabilities: {},
+        workerId: leased ? (onlineWorker?.id ?? state.workers[0]?.id ?? null) : null,
+        leaseId: leased ? stableUuid(`lease:${execution.id}`) : null,
+        attempt: leased ? 1 : 0,
+        maxAttempts: 3,
+        leaseExpiresAt:
+          leased && status !== "completed" && status !== "failed" ? minutesAhead(5) : null,
+        lastLeaseRenewedAt: leased ? execution.updatedAt : null,
+        claimedAt: leased ? (execution.startedAt ?? execution.createdAt) : null,
+        acceptedAt: leased ? (execution.startedAt ?? execution.createdAt) : null,
+        startedAt: execution.startedAt,
+        finishedAt: execution.finishedAt,
+        cancellationRequestedAt: execution.cancellationRequestedAt,
+        cancellationReason: execution.cancellationReason,
+        failureCode: execution.failureCode,
+        createdAt: execution.createdAt,
+        updatedAt: execution.updatedAt,
+      };
+    });
+}
+
+function toPlanModel(candidate: TaskRouteCandidate) {
+  return {
+    provider: candidate.provider,
+    model: candidate.model,
+    providerConnectionId: candidate.providerConnectionId,
+    score: candidate.score,
+    reason: candidate.reason,
+  };
+}
+
+function buildDemoPlan(
+  route: TaskRouteResult,
+  agentId: string | null,
+  createdAt: string,
+): ExecutionPlan | null {
+  if (!route.primary) return null;
+  return {
+    schemaVersion: "1.0.0",
+    mode: route.mode,
+    taskKind: route.taskKind,
+    complexity: route.analysis.complexity,
+    requiresTools: route.analysis.requiresTools,
+    estimatedContextTokens: route.analysis.estimatedContextTokens,
+    selectedAgentId: agentId,
+    primary: toPlanModel(route.primary),
+    fallbacks: route.fallbacks.slice(0, 8).map(toPlanModel),
+    reason: route.reason.slice(0, 500),
+    warnings: route.warnings.slice(0, 32).map((w) => w.slice(0, 500)),
+    createdAt,
+  };
+}
+
+function generateWorkerToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function allowedProviderSettings(type: ProviderConnection["type"], input: Record<string, unknown>) {
+  const settings: Record<string, unknown> = {};
+  if (
+    typeof input.timeoutSeconds === "number" &&
+    Number.isFinite(input.timeoutSeconds) &&
+    input.timeoutSeconds >= 1 &&
+    input.timeoutSeconds <= 300
+  ) {
+    settings.timeoutSeconds = input.timeoutSeconds;
+  }
+  if (
+    type === "openai" &&
+    typeof input.organization === "string" &&
+    /^[A-Za-z0-9_-]+$/.test(input.organization)
+  ) {
+    settings.organization = input.organization;
+  }
+  return settings;
 }
 
 export async function resetDemoState(): Promise<void> {
@@ -1004,6 +1146,15 @@ export async function demoApi<T>(
       );
     }
 
+    if (resource === "jobs" && !id && method === "GET") {
+      return respond({ jobs: deriveJobs(state) } as T);
+    }
+    if (resource === "jobs" && id && method === "GET") {
+      const found = deriveJobs(state).find((j) => j.id === id);
+      if (!found) throw new ApiError({ code: "NOT_FOUND", message: "Job not found" }, 404);
+      return respond(found as T);
+    }
+
     if (resource === "agents" && !id && method === "GET") {
       return respond({ agents: state.agents } as T);
     }
@@ -1039,7 +1190,13 @@ export async function demoApi<T>(
     if (resource === "agents" && id && method === "PATCH") {
       const found = state.agents.find((a) => a.id === id);
       if (!found) throw new Error("Agent not found");
-      found.configuration = record(body.configuration);
+      if (typeof body.name === "string" && body.name.trim()) found.name = body.name.trim();
+      if (body.description !== undefined) {
+        found.description = typeof body.description === "string" ? body.description : null;
+      }
+      if (body.configuration !== undefined) {
+        found.configuration = record(body.configuration);
+      }
       found.updatedAt = new Date().toISOString();
       save(state);
       return respond(found as T);
@@ -1052,19 +1209,31 @@ export async function demoApi<T>(
     }
     if (resource === "executions" && !id && method === "POST") {
       const now = new Date().toISOString();
+      const taskText = string(body.task);
+      const manualInput: Record<string, unknown> = body.manual ? { ...record(body.manual) } : {};
+      if (string(body.agentId)) manualInput.agentId = string(body.agentId);
+      const route = resolveRoute(
+        taskText,
+        Object.keys(manualInput).length > 0 ? manualInput : undefined,
+        state,
+      );
+      const fallbackAgent =
+        state.agents.find((a) => a.status === "active") ?? state.agents[0] ?? null;
+      const agentId = route.agent?.id ?? fallbackAgent?.id ?? DEMO_ORG_ID;
       const execution: Execution = {
         id: crypto.randomUUID(),
         organizationId: parts[2] ?? DEMO_ORG_ID,
-        agentId: string(body.agentId),
+        agentId,
         requestedByUserId: DEMO_USER.id,
         status: "queued",
-        task: string(body.task),
-        correlationId: null,
+        task: taskText,
+        correlationId: string(body.correlationId) || crypto.randomUUID(),
         startedAt: null,
         finishedAt: null,
         cancellationRequestedAt: null,
         cancellationReason: null,
         failureCode: null,
+        executionPlan: buildDemoPlan(route, agentId, now),
         createdAt: now,
         updatedAt: now,
       };
@@ -1214,7 +1383,7 @@ export async function demoApi<T>(
         status: "active",
         baseUrlConfigured: string(body.baseUrl).length > 0,
         hasCredential: string(body.credential).length > 0,
-        settings: { baseUrl: string(body.baseUrl) },
+        settings: allowedProviderSettings(type, record(body.settings)),
         validationStatus: "unknown",
         validationCode: null,
         discoveredModelCount: 0,
@@ -1227,14 +1396,60 @@ export async function demoApi<T>(
       save(state);
       return respond(connection as T);
     }
+    if (resource === "providers" && id && action === "credential" && method === "PATCH") {
+      const found = state.providers.find((p) => p.id === id);
+      if (!found) throw new Error("Provider not found");
+      const credential = string(body.credential).trim();
+      if (!credential) {
+        throw new ApiError({ code: "VALIDATION_ERROR", message: "API key is required" }, 400);
+      }
+      const now = new Date().toISOString();
+      found.hasCredential = true;
+      found.credentialUpdatedAt = now;
+      found.validationStatus = "unknown";
+      found.validationCode = null;
+      found.updatedAt = now;
+      save(state);
+      return respond(found as T);
+    }
+    if (resource === "providers" && id && !action && method === "PATCH") {
+      const found = state.providers.find((p) => p.id === id);
+      if (!found) throw new Error("Provider not found");
+      if (typeof body.name === "string" && body.name.trim()) found.name = body.name.trim();
+      if (body.status === "active" || body.status === "disabled") found.status = body.status;
+      if (typeof body.baseUrl === "string") {
+        found.baseUrlConfigured = body.baseUrl.trim().length > 0;
+      }
+      if (body.settings !== undefined) {
+        found.settings = allowedProviderSettings(found.type, record(body.settings));
+      }
+      found.updatedAt = new Date().toISOString();
+      save(state);
+      return respond(found as T);
+    }
     if (resource === "providers" && id && action === "validate" && method === "POST") {
       const found = state.providers.find((p) => p.id === id);
       if (!found) throw new Error("Provider not found");
-      found.validationStatus = "valid";
+      const ok = found.status === "active" && (found.hasCredential || found.type === "ollama");
+      found.validationStatus = ok ? "valid" : "invalid";
+      found.validationCode = ok
+        ? "VALID"
+        : found.status !== "active"
+          ? "PROVIDER_UNAVAILABLE"
+          : "PROVIDER_UNAUTHORIZED";
       found.lastValidatedAt = new Date().toISOString();
       found.updatedAt = found.lastValidatedAt;
       save(state);
-      return respond(found as T);
+      const result: ProviderValidationResult = {
+        ok,
+        code: found.validationCode,
+        message: ok
+          ? "Connection verified with the provider."
+          : "Provider rejected the connection settings.",
+        checkedAt: found.lastValidatedAt,
+        status: ok ? "valid" : "invalid",
+      };
+      return respond(result as T);
     }
     if (resource === "providers" && id && action === "models" && method === "GET") {
       return respond({ models: state.models.filter((m) => m.providerConnectionId === id) } as T);
@@ -1242,8 +1457,7 @@ export async function demoApi<T>(
     if (
       resource === "providers" &&
       id &&
-      action === "models" &&
-      parts[6] === "discover" &&
+      ((action === "discover" && !parts[6]) || (action === "models" && parts[6] === "discover")) &&
       method === "POST"
     ) {
       const found = state.providers.find((p) => p.id === id);
@@ -1256,17 +1470,28 @@ export async function demoApi<T>(
           providerConnectionId: id,
           modelId: found.type === "ollama" ? "qwen2.5-coder:7b" : `${found.type}-model-1`,
           displayName: `${found.type} model 1`,
-          capabilities: { tools: true, vision: false, context: 32000 },
+          capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
           available: true,
           discoveredAt: now,
           lastSeenAt: now,
         });
       }
-      found.discoveredModelCount = state.models.filter((m) => m.providerConnectionId === id).length;
+      const models = state.models.filter((m) => m.providerConnectionId === id);
+      found.discoveredModelCount = models.length;
       found.validationStatus = "valid";
-      found.updatedAt = new Date().toISOString();
+      found.validationCode = "VALID";
+      found.lastValidatedAt = new Date().toISOString();
+      found.updatedAt = found.lastValidatedAt;
       save(state);
-      return respond({ models: state.models.filter((m) => m.providerConnectionId === id) } as T);
+      const result: ProviderDiscoveryResult = {
+        ok: true,
+        code: "VALID",
+        message: `Discovered ${models.length} ${models.length === 1 ? "model" : "models"}.`,
+        checkedAt: found.lastValidatedAt,
+        status: "valid",
+        models,
+      };
+      return respond(result as T);
     }
 
     if (resource === "workers" && !id && method === "GET") {
@@ -1289,7 +1514,14 @@ export async function demoApi<T>(
       };
       state.workers.push(worker);
       save(state);
-      return respond({ worker, token: `kairo_demo_${crypto.randomUUID()}` } as T);
+      return respond({ worker, token: generateWorkerToken() } as T);
+    }
+    if (resource === "workers" && id && action === "credential" && method === "POST") {
+      const found = state.workers.find((w) => w.id === id);
+      if (!found) throw new ApiError({ code: "NOT_FOUND", message: "Worker not found" }, 404);
+      found.updatedAt = new Date().toISOString();
+      save(state);
+      return respond({ worker: found, token: generateWorkerToken() } as T);
     }
     if (resource === "workers" && id && method === "PATCH") {
       const found = state.workers.find((w) => w.id === id);

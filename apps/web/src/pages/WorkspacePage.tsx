@@ -15,7 +15,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
 import type {
@@ -26,14 +26,24 @@ import type {
   TaskRouteResult,
 } from "../api/types";
 import { Badge, Button, Field, Input, Panel, Select, TextArea } from "../components/ui";
+import {
+  hydrateAgentSelection,
+  type ManualSelection,
+  resolveAgentParamHydration,
+} from "../lib/agent-config";
+import { providerModelsQueryKey } from "../lib/provider-queries";
 import { useAuth } from "../store/auth";
 import { useDrafts } from "../store/drafts";
 import { usePreferences } from "../store/preferences";
 
-type ManualSelection = { agentId: string; provider: string; model: string; enabled: boolean };
 type TaskRouteBody = {
   task: string;
-  manual?: { agentId?: string; provider?: string; model?: string };
+  manual?: {
+    agentId?: string;
+    provider?: string;
+    model?: string;
+    providerConnectionId?: string;
+  };
 };
 
 const suggestions = [
@@ -77,7 +87,7 @@ function capabilityLabels(model?: ProviderModel | null): string[] {
   return result;
 }
 
-export function WorkspacePage() {
+export function WorkspacePage({ embedded = false }: { embedded?: boolean }) {
   const { orgId = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const token = useAuth((s) => s.token);
@@ -96,6 +106,7 @@ export function WorkspacePage() {
     agentId: "",
     provider: "",
     model: "",
+    providerConnectionId: "",
   });
 
   const agents = useQuery({
@@ -117,6 +128,23 @@ export function WorkspacePage() {
     if (draft) setTask(draft.task);
   }, [draftId, drafts]);
 
+  const agentParam = searchParams.get("agent");
+  const lastAppliedAgentParamRef = useRef<string | null>(null);
+  useEffect(() => {
+    const result = resolveAgentParamHydration({
+      agentParam,
+      lastAppliedParam: lastAppliedAgentParamRef.current,
+      agentsPending: agents.isPending,
+      providersPending: providers.isPending,
+      agentList,
+      connectionList,
+    });
+    lastAppliedAgentParamRef.current = result.nextAppliedParam;
+    if (result.apply) {
+      setManual(result.selection);
+    }
+  }, [agentParam, agentList, connectionList, agents.isPending, providers.isPending]);
+
   const routeBody = useMemo<TaskRouteBody>(
     () => ({
       task: task.trim() || "Help me with a task",
@@ -125,6 +153,7 @@ export function WorkspacePage() {
             agentId: manual.agentId || undefined,
             provider: manual.provider || undefined,
             model: manual.model || undefined,
+            providerConnectionId: manual.providerConnectionId || undefined,
           }
         : undefined,
     }),
@@ -149,8 +178,9 @@ export function WorkspacePage() {
     setManual((m) => ({
       ...m,
       agentId: recommended.id,
-      provider: asString(config.modelProvider) || route.data.provider || "",
-      model: asString(config.model) || route.data.model || "",
+      provider: route.data?.provider || asString(config.modelProvider) || "",
+      model: route.data?.model || asString(config.model) || "",
+      providerConnectionId: route.data?.providerConnectionId ?? "",
     }));
   }, [route.data, manual.agentId, agentList]);
 
@@ -160,11 +190,16 @@ export function WorkspacePage() {
   );
   const effectiveProvider = manual.enabled ? manual.provider : (preview?.provider ?? "");
   const effectiveModel = manual.enabled ? manual.model : (preview?.model ?? "");
-  const selectedConnection = connectionList.find(
-    (p) => p.type === effectiveProvider && p.status === "active",
-  );
+  const selectedConnection =
+    connectionList.find(
+      (p) =>
+        p.status === "active" &&
+        (manual.providerConnectionId
+          ? p.id === manual.providerConnectionId
+          : p.type === effectiveProvider),
+    ) ?? null;
   const models = useQuery({
-    queryKey: ["provider-models", orgId, selectedConnection?.id],
+    queryKey: providerModelsQueryKey(orgId, selectedConnection?.id),
     queryFn: () =>
       api<{ models: ProviderModel[] }>(
         `/v1/organizations/${orgId}/providers/${selectedConnection?.id}/models`,
@@ -189,6 +224,7 @@ export function WorkspacePage() {
                 agentId: manual.agentId || undefined,
                 provider: manual.provider || undefined,
                 model: manual.model || undefined,
+                providerConnectionId: manual.providerConnectionId || undefined,
               }
             : undefined,
         }),
@@ -207,11 +243,14 @@ export function WorkspacePage() {
       }
       const payload: Record<string, unknown> = { task: trimmed };
       if (agentId) payload.agentId = agentId;
-      if (manual.enabled && (manual.provider || manual.model)) {
+      if (manual.enabled && (manual.provider || manual.model || manual.providerConnectionId)) {
         payload.manual = {
           ...(manual.agentId ? { agentId: manual.agentId } : {}),
           ...(manual.provider ? { provider: manual.provider } : {}),
           ...(manual.model ? { model: manual.model } : {}),
+          ...(manual.providerConnectionId
+            ? { providerConnectionId: manual.providerConnectionId }
+            : {}),
         };
       }
       return api<Execution>(`/v1/organizations/${orgId}/executions`, {
@@ -261,37 +300,48 @@ export function WorkspacePage() {
     });
 
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col gap-8">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-3">
-          <div className="inline-flex items-center gap-2 rounded-full border border-line bg-panel/50 px-3 py-1 text-xs text-muted">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Ready
+    <div
+      className={
+        embedded
+          ? "mx-auto flex w-full max-w-5xl flex-col gap-5"
+          : "mx-auto flex w-full max-w-5xl flex-col gap-8"
+      }
+    >
+      {!embedded && (
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-3">
+            <div className="inline-flex items-center gap-2 rounded-full border border-line bg-panel/50 px-3 py-1 text-xs text-muted">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Ready
+            </div>
+            <h1 className="max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">
+              What are we working on?
+            </h1>
+            <p className="max-w-2xl text-base leading-7 text-muted">
+              Describe anything you want to research, create, analyse, or build.
+            </p>
           </div>
-          <h1 className="max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">
-            What are we working on?
-          </h1>
-          <p className="max-w-2xl text-base leading-7 text-muted">
-            Describe anything you want to research, create, analyse, or build.
-          </p>
+          {drafts.length > 0 && (
+            <button
+              type="button"
+              className="flex items-center gap-2 rounded-lg border border-line bg-panel/40 px-3 py-2 text-xs text-muted hover:text-text"
+              onClick={() => nav(`/orgs/${orgId}/new?tab=drafts`)}
+            >
+              <Bookmark size={14} /> {drafts.length} saved {drafts.length === 1 ? "task" : "tasks"}
+            </button>
+          )}
         </div>
-        {drafts.length > 0 && (
-          <button
-            type="button"
-            className="flex items-center gap-2 rounded-lg border border-line bg-panel/40 px-3 py-2 text-xs text-muted hover:text-text"
-            onClick={() => nav(`/orgs/${orgId}/drafts`)}
-          >
-            <Bookmark size={14} /> {drafts.length} saved {drafts.length === 1 ? "task" : "tasks"}
-          </button>
-        )}
-      </div>
+      )}
 
-      <Panel className="overflow-hidden border-line/80 bg-panel/70 shadow-[0_20px_80px_-60px_rgba(125,211,167,0.45)]">
+      <Panel className="overflow-hidden border-line bg-surface">
         <TextArea
           value={task}
           onChange={(e) => setTask(e.target.value)}
-          rows={6}
+          rows={embedded ? 5 : 6}
+          maxLength={10000}
+          aria-label="Task description"
+          data-task-composer=""
           placeholder="Describe your task. Kairo will choose the right agent and model..."
-          className="min-h-[180px] resize-y border-0 bg-transparent px-5 py-5 text-base leading-7 text-text placeholder:text-muted/60 focus:border-0"
+          className="min-h-[160px] resize-y border-0 bg-transparent px-5 py-5 text-base leading-7 text-text placeholder:text-muted focus:border-0"
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canStart) {
               e.preventDefault();
@@ -351,7 +401,10 @@ export function WorkspacePage() {
       </Panel>
 
       <Panel className="overflow-hidden">
-        <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div
+          data-tour="route-trace"
+          className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between"
+        >
           <div className="min-w-0 space-y-2">
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <Sparkles size={15} className="text-accent" />
@@ -405,12 +458,13 @@ export function WorkspacePage() {
                 type="button"
                 key={candidate.agentId}
                 onClick={() => {
-                  setManual({
-                    enabled: true,
-                    agentId: candidate.agentId,
-                    provider: candidate.provider ?? "",
-                    model: candidate.model ?? "",
-                  });
+                  setManual(
+                    hydrateAgentSelection(
+                      agentList.find((a) => a.id === candidate.agentId),
+                      connectionList,
+                      { provider: candidate.provider, model: candidate.model },
+                    ),
+                  );
                   setShowChange(true);
                 }}
                 className="bg-panel p-4 text-left hover:bg-panel2/70"
@@ -526,12 +580,13 @@ export function WorkspacePage() {
                         type="button"
                         key={candidate.agentId}
                         onClick={() =>
-                          setManual({
-                            enabled: true,
-                            agentId: candidate.agentId,
-                            provider: candidate.provider ?? "",
-                            model: candidate.model ?? "",
-                          })
+                          setManual(
+                            hydrateAgentSelection(
+                              agentList.find((a) => a.id === candidate.agentId),
+                              connectionList,
+                              { provider: candidate.provider, model: candidate.model },
+                            ),
+                          )
                         }
                         className="flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-bg/30 p-3 text-left hover:bg-panel2/60"
                       >
@@ -555,14 +610,7 @@ export function WorkspacePage() {
                       onChange={(e) => {
                         const id = e.target.value;
                         const agent = agentList.find((a) => a.id === id);
-                        const config = configOf(agent);
-                        setManual((m) => ({
-                          ...m,
-                          enabled: true,
-                          agentId: id,
-                          provider: asString(config.modelProvider),
-                          model: asString(config.model),
-                        }));
+                        setManual(hydrateAgentSelection(agent, connectionList));
                       }}
                     >
                       <option value="">Select agent...</option>
@@ -574,24 +622,32 @@ export function WorkspacePage() {
                     </Select>
                   </Field>
                   <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="Provider">
+                    <Field label="Provider connection">
                       <Select
-                        value={manual.provider}
-                        onChange={(e) =>
+                        value={
+                          manual.providerConnectionId ||
+                          connectionList.find(
+                            (p) => p.status === "active" && p.type === manual.provider,
+                          )?.id ||
+                          ""
+                        }
+                        onChange={(e) => {
+                          const selected = connectionList.find((p) => p.id === e.target.value);
                           setManual((m) => ({
                             ...m,
                             enabled: true,
-                            provider: e.target.value,
+                            providerConnectionId: selected?.id ?? "",
+                            provider: selected?.type ?? "",
                             model: "",
-                          }))
-                        }
+                          }));
+                        }}
                       >
                         <option value="">Select provider...</option>
                         {connectionList
                           .filter((p) => p.status === "active")
                           .map((p) => (
-                            <option key={p.id} value={p.type}>
-                              {p.name}
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({p.type})
                             </option>
                           ))}
                       </Select>

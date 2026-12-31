@@ -88,6 +88,11 @@ export function normalizeHarnessExecution(
       timeoutSeconds: settings.timeoutSeconds ?? DEFAULT_MODEL_TIMEOUT_SECONDS,
       streamResponses: settings.streamResponses ?? false,
     },
+    tools: (configuration.tools ?? []).map((tool) => ({
+      name: tool.name,
+      allowed: tool.allowed,
+      permissions: [...new Set(tool.permissions)],
+    })),
     grantedPermissions: [...new Set(configuration.grantedPermissions ?? [])],
     policy: {
       maxIterations: policy.maxIterations,

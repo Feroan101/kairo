@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { HarnessExecutionInputSchema } from "@kairo/contracts";
+import { Value } from "@sinclair/typebox/value";
 import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAgent, updateAgent } from "../src/agents/service.ts";
@@ -1201,5 +1203,151 @@ describe("execution service", () => {
         task: "Missing agent",
       }),
     ).rejects.toMatchObject({ cause: { code: "23503" } });
+  });
+
+  it("passes configured tool permissions through the harness execution spec", async () => {
+    const db = database().database;
+    const { owner, organization, agent } = await setupOrganization();
+    const configuration = {
+      ...validAgentConfiguration(),
+      tools: [{ name: "run_command", allowed: true, permissions: ["command.execute"] }],
+      grantedPermissions: ["command.execute"],
+    };
+    await updateAgent(db, {
+      organizationId: organization.id,
+      agentId: agent.id,
+      actorUserId: owner.id,
+      configuration,
+    });
+
+    const execution = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: owner.id,
+      agentId: agent.id,
+      task: "Run tests with shell",
+    });
+
+    const [row] = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(eq(executions.id, execution.id));
+    expect(row?.harnessSpec?.tools).toEqual([
+      { name: "run_command", allowed: true, permissions: ["command.execute"] },
+    ]);
+    expect(row?.harnessSpec?.grantedPermissions).toEqual(["command.execute"]);
+    expect(
+      Value.Check(HarnessExecutionInputSchema, {
+        schemaVersion: "1.0.0",
+        jobId: randomUUID(),
+        organizationId: organization.id,
+        executionId: execution.id,
+        agentId: agent.id,
+        attempt: 1,
+        correlationId: null,
+        task: execution.task,
+        execution: row?.harnessSpec,
+      }),
+    ).toBe(true);
+  });
+
+  it("honors manual model selection without mutating stored agent configuration or tool permissions", async () => {
+    const db = database().database;
+    const { owner, organization, agent } = await setupOrganization();
+    const storedTools = [{ name: "run_command", allowed: true, permissions: ["command.execute"] }];
+    const baseConfiguration = {
+      ...validAgentConfiguration(),
+      modelProvider: "openai",
+      model: "agent-configured-model",
+      providerConnectionId: undefined,
+      tools: storedTools,
+      grantedPermissions: ["command.execute"],
+    };
+    await updateAgent(db, {
+      organizationId: organization.id,
+      agentId: agent.id,
+      actorUserId: owner.id,
+      configuration: baseConfiguration,
+    });
+
+    const [connection] = await db.db
+      .insert(providerConnections)
+      .values({
+        organizationId: organization.id,
+        createdByUserId: owner.id,
+        type: "openai",
+        name: "Manual Override Provider",
+        status: "active",
+        credentialCiphertext: "encrypted-manual-credential",
+        validationStatus: "valid",
+      })
+      .returning();
+    if (!connection) throw new Error("Failed to create manual provider connection");
+    await db.db.insert(providerModels).values([
+      {
+        organizationId: organization.id,
+        providerConnectionId: connection.id,
+        providerType: "openai",
+        modelId: "manual-model-a",
+        displayName: "Manual Model A",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      },
+      {
+        organizationId: organization.id,
+        providerConnectionId: connection.id,
+        providerType: "openai",
+        modelId: "manual-model-b",
+        displayName: "Manual Model B",
+        capabilities: { streaming: true, toolCalls: true, structuredOutput: true },
+        available: true,
+      },
+    ]);
+
+    const first = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: owner.id,
+      agentId: agent.id,
+      task: "Summarize deployment notes for the team",
+      manual: {
+        provider: "openai",
+        model: "manual-model-a",
+        providerConnectionId: connection.id,
+      },
+    });
+    const second = await createExecution(db, {
+      organizationId: organization.id,
+      requestedByUserId: owner.id,
+      agentId: agent.id,
+      task: "Summarize the architecture overview",
+      manual: { agentId: agent.id, provider: "openai", model: "manual-model-b" },
+    });
+
+    expect(first.agentId).toBe(agent.id);
+    expect(first.executionPlan?.mode).toBe("manual");
+    expect(first.executionPlan?.primary?.model).toBe("manual-model-a");
+    expect(first.executionPlan?.fallbacks).toEqual([]);
+    expect(second.executionPlan?.mode).toBe("manual");
+    expect(second.executionPlan?.primary?.model).toBe("manual-model-b");
+
+    const snapshots = await db.db
+      .select({ harnessSpec: executions.harnessSpec })
+      .from(executions)
+      .where(inArray(executions.id, [first.id, second.id]));
+    expect(snapshots).toHaveLength(2);
+    for (const snapshot of snapshots) {
+      expect(snapshot.harnessSpec?.model.model).toMatch(/^manual-model-[ab]$/);
+      expect(snapshot.harnessSpec?.model.provider).toBe("openai");
+      expect(snapshot.harnessSpec?.model.providerConnectionId).toBe(connection.id);
+      expect(snapshot.harnessSpec?.tools).toEqual(storedTools);
+      expect(snapshot.harnessSpec?.grantedPermissions).toEqual(["command.execute"]);
+    }
+
+    const [storedAgent] = await db.db
+      .select({ configuration: agents.configuration })
+      .from(agents)
+      .where(eq(agents.id, agent.id));
+    expect(storedAgent?.configuration.model).toBe("agent-configured-model");
+    expect(storedAgent?.configuration.tools).toEqual(storedTools);
+    expect(storedAgent?.configuration.providerConnectionId).toBeUndefined();
   });
 });

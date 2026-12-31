@@ -295,9 +295,11 @@ Implemented in `apps/web` (React + Vite + TypeScript + Tailwind + TanStack Query
 - Tool permissions.
 - Agent details and status.
 
-Implemented: list/create/detail/status pages, model/provider selection, and provider-connection linking. Tool-permission editing UI is still minimal (configuration is visible; advanced editor pending).
+Implemented: list/create/detail/status pages, model/provider selection by connection, and provider-connection linking. Agent creation and detail pages include a tool-permission and model settings editor backed by `PATCH /v1/organizations/:organizationId/agents/:agentId` (creator or org admin): `run_command` catalog toggle, custom tool rules, per-tool permissions, `grantedPermissions` derivation (allowed tools stay within `grantedPermissions`), `maxToolCalls` and `streamResponses` settings, and model capability warnings for streaming/tool calls.
 
-#### 7.3 Execution interface (complete, polling)
+`configuration.tools` and `grantedPermissions` are passed in `HarnessExecutionSpec` and applied by the native harness: non-empty `tools` restricts which registered tools run and overrides each tool's `allowed` flag and required permissions. The native harness currently registers one built-in sandboxed command tool (`run_command`, requiring `command.execute`); tool names in agent rules are intersected with registered harness tools. With a `providerConnectionId` set on the agent, the control plane validates connection ownership/status, model availability, streaming capability, and tool-call capability.
+
+#### 7.3 Execution interface (complete, WebSocket live + REST fallback)
 
 - Start an execution.
 - View execution status.
@@ -308,7 +310,9 @@ Implemented: list/create/detail/status pages, model/provider selection, and prov
 - Browse execution history.
 - Choose an agent, provider, and model automatically or override them before starting.
 
-Implemented via REST polling for execution status/events. The workspace shows a structured activity timeline, tool calls and results, generated files, final output, and token usage; history includes search, filters, and status summaries. Live WebSocket/SSE push updates are still pending; real API manual selection currently updates the selected agent configuration. Demo mode advances local executions through the same interface.
+Live updates use the authenticated WebSocket endpoint `GET /v1/organizations/:organizationId/executions/:executionId/live` (Bearer header or `["bearer", token]` subprotocols). The server sends an initial `snapshot`, then `event`, `execution`, and `pong` messages; browser WebSockets authenticate with `["bearer", token]` subprotocols so tokens never appear in URLs or echoed subprotocols. The frontend (`useExecutionLive`) merges pushed events by `eventId` in chronological order, sends application pings, reconnects with exponential backoff, and keeps REST polling active as a slower background sync while live (and falls back to fast REST polling whenever the socket is disconnected or in demo mode).
+
+The workspace shows a structured activity timeline, tool calls and results, generated files, final output, and token usage; history includes search, filters, and status summaries. Manual selection supports `provider`, `model`, and `providerConnectionId` overrides (plus agent selection) without mutating the stored agent configuration; stored `tools` and `grantedPermissions` carry over to the manual run. Demo mode advances local executions through the same interface. External model reachability from execution containers remains limited by `NetworkMode: none` until network policy is delivered.
 
 Backend orchestration foundation is in place: execution creation accepts a task without `agentId`, resolves an agent/model route on the control plane, persists the routing decision on the execution, and applies per-execution model/provider overrides when dispatching credentials. Execution state now distinguishes analysing, routing, waiting-for-tool, waiting-for-user, cancelling, and terminal outcomes. First `Esc` now requests generation interrupt (control-plane API/message, worker durable command file, harness interrupt/resume events with partial-content preservation); second `Esc` cancels the full task. Automatic fallback model switching is wired in the harness for fallback-eligible provider failures with attempted-model tracking; end-to-end validation remains limited by missing local DB/runtime fixtures.
 

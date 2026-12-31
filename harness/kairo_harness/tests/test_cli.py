@@ -37,6 +37,28 @@ def execution_input() -> dict[str, object]:
     }
 
 
+def test_build_config_from_input_maps_tool_permissions(tmp_path: Path) -> None:
+    payload = execution_input()
+    spec = payload["execution"]
+    assert isinstance(spec, dict)
+    spec["tools"] = [
+        {"name": "run_command", "allowed": True, "permissions": ["command.execute"]},
+        {"name": "filesystem.read", "allowed": False, "permissions": []},
+    ]
+    spec["grantedPermissions"] = ["command.execute"]
+    input_file = tmp_path / "execution.json"
+    input_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    config = cli.build_config_from_input(input_file)
+
+    assert config.granted_permissions == frozenset({"command.execute"})
+    assert [(tool.name, tool.allowed) for tool in config.tools] == [
+        ("run_command", True),
+        ("filesystem.read", False),
+    ]
+    assert config.tools[0].required_permissions == frozenset({"command.execute"})
+
+
 def test_cli_runs_from_versioned_input_and_writes_result(tmp_path: Path) -> None:
     input_file = tmp_path / "execution.json"
     events_file = tmp_path / "events.jsonl"

@@ -6,6 +6,7 @@ import { agentRoutes } from "./agents/routes.ts";
 import { loadServerConfig, type ServerConfig } from "./config.ts";
 import { checkDatabaseConnection, type Database } from "./db/client.ts";
 import { registerErrorHandling } from "./errors.ts";
+import { executionLiveRoutes } from "./executions/live.ts";
 import { executionRoutes } from "./executions/routes.ts";
 import { routingRoutes } from "./executions/routing-routes.ts";
 import { authRoutes } from "./identity/auth-routes.ts";
@@ -26,6 +27,8 @@ export interface AppOptions {
   workerHeartbeatTimeoutSeconds?: number;
   workerStaleCheckIntervalMs?: number;
   jobLeaseDurationSeconds?: number;
+  executionLivePollIntervalMs?: number;
+  executionLiveHeartbeatIntervalMs?: number;
 }
 
 export async function createApp(
@@ -43,6 +46,7 @@ export async function createApp(
             level: serverConfig.logLevel,
             redact: [
               "req.headers.authorization",
+              "req.headers['sec-websocket-protocol']",
               "req.body.password",
               "req.body.credential",
               "res.headers.set-cookie",
@@ -165,6 +169,11 @@ export async function createApp(
   await app.register(organizationRoutes, { database });
   await app.register(agentRoutes, { database });
   await app.register(executionRoutes, { database, manager: workerManager });
+  await app.register(executionLiveRoutes, {
+    database,
+    pollIntervalMs: options.executionLivePollIntervalMs,
+    heartbeatIntervalMs: options.executionLiveHeartbeatIntervalMs,
+  });
   await app.register(routingRoutes, { database });
   await app.register(providerRoutes, {
     database,

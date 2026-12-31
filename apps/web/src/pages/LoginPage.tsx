@@ -1,10 +1,11 @@
+import { ArrowRight, LockKey } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Boxes, LockKeyhole, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { clearDemoSignedOut, DEMO_ORG_ID, DEMO_USER, isDemoMode } from "../api/demo";
 import type { LoginResponse, Organization, User } from "../api/types";
+import { BrandMark } from "../components/BrandMark";
 import { Button, Field, Input, Panel } from "../components/ui";
 import { useAuth } from "../store/auth";
 import { useOrg } from "../store/org";
@@ -22,7 +23,8 @@ export function LoginPage() {
   const nav = useNavigate();
   const loc = useLocation();
   const qc = useQueryClient();
-  const target = (loc.state as { from?: string } | null)?.from ?? "/";
+  const from = (loc.state as { from?: string } | null)?.from;
+  const target = from?.startsWith("/") && !from.startsWith("//") && from !== "/login" ? from : "/";
 
   function finish(token: string, user: User, organizationId?: string) {
     clearDemoSignedOut();
@@ -62,78 +64,76 @@ export function LoginPage() {
       }
       finish(login.token, login.user, organizationId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Request failed");
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not sign in. Check your email and password, then try again.",
+      );
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="grid min-h-screen bg-bg lg:grid-cols-[1.05fr_1fr]">
-      <div className="relative hidden flex-col justify-between overflow-hidden border-r border-line p-12 lg:flex">
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_20%_20%,rgba(125,211,167,0.14),transparent_35%),radial-gradient(circle_at_80%_70%,rgba(96,165,250,0.10),transparent_40%)]" />
-        <div className="relative flex items-center gap-2 text-lg font-semibold">
-          <Boxes size={20} className="text-accent" /> Kairo
+    <div className="grid min-h-[100dvh] bg-bg lg:grid-cols-2">
+      <div className="hidden flex-col justify-between border-r border-line bg-surface p-12 lg:flex">
+        <div className="flex items-center gap-2.5 text-lg font-semibold text-text">
+          <BrandMark size={28} /> Kairo
         </div>
-        <div className="relative max-w-xl">
-          <div className="inline-flex items-center gap-2 rounded-full border border-line bg-panel/60 px-3 py-1 text-xs text-muted">
-            <Sparkles size={13} className="text-accent" /> Native agent execution
-          </div>
-          <h1 className="mt-6 text-5xl font-semibold leading-[1.05] tracking-tight">
-            Describe the work. Let Kairo carry it out.
-          </h1>
-          <p className="mt-5 text-base leading-7 text-muted">
-            One workspace to research, build, and verify autonomous work with real execution
-            history.
+        <div className="max-w-xl">
+          <p className="text-xs font-medium text-text2">Native agent execution</p>
+          <p className="mt-4 text-2xl font-semibold text-text">
+            Describe the work. Check the route. Watch it run.
           </p>
-          <div className="mt-10 grid grid-cols-3 gap-4 text-sm">
-            <div className="rounded-xl border border-line bg-panel/50 p-4">
-              <div className="text-2xl font-semibold text-accent">01</div>
-              <div className="mt-2 text-muted">Choose task</div>
+          <p className="mt-4 text-base text-text2">
+            Assign tasks to agents with the right model, tools, and worker, and keep a full record
+            of every run.
+          </p>
+          <dl className="mt-10 grid grid-cols-3 gap-4 border-t border-line pt-6 text-sm">
+            <div>
+              <dt className="font-mono text-xs text-text2">01</dt>
+              <dd className="mt-1 font-medium text-text">Write a task</dd>
             </div>
-            <div className="rounded-xl border border-line bg-panel/50 p-4">
-              <div className="text-2xl font-semibold text-accent">02</div>
-              <div className="mt-2 text-muted">Review selection</div>
+            <div>
+              <dt className="font-mono text-xs text-text2">02</dt>
+              <dd className="mt-1 font-medium text-text">Review routing</dd>
             </div>
-            <div className="rounded-xl border border-line bg-panel/50 p-4">
-              <div className="text-2xl font-semibold text-accent">03</div>
-              <div className="mt-2 text-muted">Watch execution</div>
+            <div>
+              <dt className="font-mono text-xs text-text2">03</dt>
+              <dd className="mt-1 font-medium text-text">Inspect results</dd>
             </div>
-          </div>
+          </dl>
         </div>
-        <div className="relative text-xs text-muted">Kairo · open source · self-hostable</div>
+        <div className="text-xs text-text2">Kairo · open source · self-hostable</div>
       </div>
 
       <div className="flex items-center justify-center p-6">
-        <Panel className="w-full max-w-md space-y-6 p-7">
-          <div className="lg:hidden flex items-center gap-2 text-lg font-semibold">
-            <Boxes size={18} className="text-accent" /> Kairo
+        <Panel className="w-full max-w-md space-y-6 p-6 sm:p-8">
+          <div className="flex items-center gap-2.5 text-base font-semibold text-text lg:hidden">
+            <BrandMark size={26} /> Kairo
           </div>
           <div>
-            <h2 className="text-2xl font-semibold tracking-tight">
-              {mode === "login" ? "Welcome back" : "Create your account"}
-            </h2>
-            <p className="mt-1 text-sm text-muted">
+            <h1 className="text-xl font-semibold text-text">
+              {mode === "login" ? "Sign in to Kairo" : "Create your Kairo account"}
+            </h1>
+            <p className="mt-1 text-sm text-text2">
               {isDemoMode()
-                ? "Preview the full workspace instantly, or sign in with form data."
-                : "Sign in to manage agents and executions."}
+                ? "Open the demo workspace instantly, or sign in with credentials."
+                : "Use your work email and password to manage agents and tasks."}
             </p>
           </div>
 
           {isDemoMode() && (
-            <Button onClick={enterDemo} className="w-full">
-              <span className="flex w-full items-center justify-center gap-2">
-                <Sparkles size={15} /> Enter demo workspace <ArrowRight size={15} />
-              </span>
-            </Button>
-          )}
-
-          {isDemoMode() && (
-            <div className="flex items-center gap-3 text-xs text-muted">
-              <span className="h-px flex-1 bg-line" />
-              or use credentials
-              <span className="h-px flex-1 bg-line" />
-            </div>
+            <>
+              <Button onClick={enterDemo} className="w-full min-h-10">
+                Enter demo workspace <ArrowRight size={16} aria-hidden="true" />
+              </Button>
+              <div className="flex items-center gap-3 text-xs text-text2">
+                <span className="h-px flex-1 bg-line" aria-hidden="true" />
+                <span>or use credentials</span>
+                <span className="h-px flex-1 bg-line" aria-hidden="true" />
+              </div>
+            </>
           )}
 
           <form className="space-y-4" onSubmit={submit}>
@@ -143,6 +143,7 @@ export function LoginPage() {
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   required
+                  autoComplete="name"
                 />
               </Field>
             )}
@@ -171,31 +172,39 @@ export function LoginPage() {
               </Field>
             )}
             {error && (
-              <div className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+              <div
+                role="alert"
+                className="rounded-sm border border-bad-border bg-bad-bg px-3 py-2 text-sm text-bad-ink"
+              >
                 {error}
               </div>
             )}
-            <Button type="submit" disabled={busy} className="w-full">
-              <span className="flex w-full items-center justify-center gap-2">
-                <LockKeyhole size={14} />{" "}
-                {busy ? "Please wait..." : mode === "login" ? "Sign in" : "Create account"}
-              </span>
+            <Button type="submit" disabled={busy} className="w-full min-h-10">
+              <LockKey size={16} aria-hidden="true" />
+              {busy ? "Signing in…" : mode === "login" ? "Sign in" : "Create account"}
             </Button>
           </form>
-          <div className="text-center text-sm text-muted">
+
+          <div className="text-center text-sm text-text2">
             {mode === "login" ? (
               <button
                 type="button"
-                className="underline decoration-line underline-offset-4 hover:text-text"
-                onClick={() => setMode("register")}
+                className="min-h-9 underline decoration-line underline-offset-4 hover:text-text"
+                onClick={() => {
+                  setMode("register");
+                  setError(null);
+                }}
               >
                 Create an account
               </button>
             ) : (
               <button
                 type="button"
-                className="underline decoration-line underline-offset-4 hover:text-text"
-                onClick={() => setMode("login")}
+                className="min-h-9 underline decoration-line underline-offset-4 hover:text-text"
+                onClick={() => {
+                  setMode("login");
+                  setError(null);
+                }}
               >
                 Use an existing account
               </button>

@@ -14,6 +14,14 @@ export type ExecutionStatus =
   | "cancelled";
 export type WorkerStatus = "pending" | "online" | "offline" | "disabled";
 export type WorkerHealth = "unknown" | "healthy" | "degraded";
+export type JobStatus =
+  | "queued"
+  | "claimed"
+  | "accepted"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
 export interface User {
   id: string;
@@ -56,8 +64,63 @@ export interface Execution {
   cancellationRequestedAt: string | null;
   cancellationReason: string | null;
   failureCode: string | null;
+  executionPlan?: ExecutionPlan | null;
   createdAt: string;
   updatedAt: string;
+}
+export interface ExecutionModelSelection {
+  provider: string;
+  model: string;
+  providerConnectionId: string | null;
+  score: number;
+  reason: string;
+}
+export interface ExecutionPlan {
+  schemaVersion: "1.0.0";
+  mode: "automatic" | "manual";
+  taskKind: "research" | "coding" | "writing" | "creative" | "general";
+  complexity: "simple" | "moderate" | "complex";
+  requiresTools: boolean;
+  estimatedContextTokens: number;
+  selectedAgentId: string | null;
+  primary: ExecutionModelSelection;
+  fallbacks: ExecutionModelSelection[];
+  reason: string;
+  warnings: string[];
+  createdAt: string;
+}
+export interface Job {
+  id: string;
+  organizationId: string;
+  executionId: string;
+  agentId: string;
+  status: JobStatus;
+  requiredCapabilities: Record<string, unknown>;
+  workerId: string | null;
+  leaseId: string | null;
+  attempt: number;
+  maxAttempts: number;
+  leaseExpiresAt: string | null;
+  lastLeaseRenewedAt: string | null;
+  claimedAt: string | null;
+  acceptedAt: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  cancellationRequestedAt: string | null;
+  cancellationReason: string | null;
+  failureCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface ProviderValidationResult {
+  ok: boolean;
+  code: string;
+  message: string;
+  checkedAt: string;
+  status: "valid" | "invalid";
+}
+export interface ProviderDiscoveryResult extends ProviderValidationResult {
+  models: ProviderModel[];
 }
 export interface ExecutionEvent {
   eventId: string;
