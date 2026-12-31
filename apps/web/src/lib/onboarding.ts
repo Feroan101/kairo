@@ -1,3 +1,4 @@
+import type { Execution, ProviderConnection } from "../api/types";
 import type { OnboardingStepId, PersistedOnboarding } from "../store/onboarding";
 import { ONBOARDING_STEP_IDS } from "../store/onboarding";
 
@@ -93,4 +94,119 @@ export function summarizeOnboarding(state: PersistedOnboarding, facts: Onboardin
     allResolved: resolvedCount === ONBOARDING_STEP_IDS.length,
     cardVisible: !state.dismissed && resolvedCount < ONBOARDING_STEP_IDS.length,
   };
+}
+
+export function buildOnboardingFacts(
+  executions: readonly Execution[],
+  connections: readonly ProviderConnection[],
+  isDemo: boolean,
+): OnboardingFacts {
+  return {
+    hasAnyExecution: executions.length > 0,
+    hasCompletedExecution: executions.some((e) => e.status === "completed"),
+    hasReadyProvider: connections.some(
+      (c) => c.status === "active" && (c.hasCredential || c.type === "ollama"),
+    ),
+    isDemo,
+  };
+}
+
+export function shouldShowOnboardingGuide(
+  summary: { cardVisible: boolean },
+  setupRequested: boolean,
+  tourActive: boolean,
+): boolean {
+  if (tourActive) return false;
+  return summary.cardVisible || setupRequested;
+}
+
+export interface TourStepMeta {
+  step: number;
+  target: string;
+  title: string;
+  body: string;
+}
+
+export const TOUR_STEPS: readonly TourStepMeta[] = [
+  {
+    step: 0,
+    target: "primary-nav",
+    title: "Primary navigation",
+    body: "Jump between Overview, New task, Activity, Agents, Providers, and Workers from here.",
+  },
+  {
+    step: 1,
+    target: "route-trace",
+    title: "Live routing preview",
+    body: "Describe a task in Dispatch to see the task kind, matched agent, provider model, and worker capacity before running it.",
+  },
+  {
+    step: 2,
+    target: "customize",
+    title: "Dashboard controls",
+    body: "Use Customize to rearrange, resize, add, or hide widgets on your Overview dashboard.",
+  },
+];
+
+export function getTourStepMeta(step: number | null): TourStepMeta | null {
+  if (step === null || !Number.isInteger(step)) return null;
+  return TOUR_STEPS.find((item) => item.step === step) ?? null;
+}
+
+export function nextTourStep(step: number): number | null {
+  const candidate = step + 1;
+  return candidate >= 0 && candidate < TOUR_STEPS.length ? candidate : null;
+}
+
+export function previousTourStep(step: number): number {
+  return Math.max(0, step - 1);
+}
+
+export interface TourTargetRect {
+  top: number;
+  left: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface TourViewportSize {
+  width: number;
+  height: number;
+}
+
+export function computeTourPopoverPosition(
+  rect: TourTargetRect | null,
+  viewport: TourViewportSize,
+  popover: { width: number; height: number } = { width: 320, height: 200 },
+  margin = 12,
+): { top: number; left: number } {
+  const clampLeft = (left: number) =>
+    Math.round(
+      Math.min(Math.max(left, margin), Math.max(margin, viewport.width - popover.width - margin)),
+    );
+  const clampTop = (top: number) =>
+    Math.round(
+      Math.min(Math.max(top, margin), Math.max(margin, viewport.height - popover.height - margin)),
+    );
+
+  if (!rect) {
+    return {
+      left: Math.round(Math.max(margin, (viewport.width - popover.width) / 2)),
+      top: clampTop(viewport.height - popover.height - 24),
+    };
+  }
+
+  const gap = 12;
+  if (rect.bottom + gap + popover.height <= viewport.height - margin) {
+    return { left: clampLeft(rect.left), top: Math.round(rect.bottom + gap) };
+  }
+  if (rect.top - gap - popover.height >= margin) {
+    return { left: clampLeft(rect.left), top: Math.round(rect.top - gap - popover.height) };
+  }
+  if (rect.right + gap + popover.width <= viewport.width - margin) {
+    return { left: Math.round(rect.right + gap), top: clampTop(rect.top) };
+  }
+  return { left: clampLeft(rect.left), top: clampTop(rect.bottom + gap) };
 }

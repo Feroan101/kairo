@@ -12,6 +12,7 @@ import {
   modelToolIssues,
   type ToolPermissionEntry,
 } from "../lib/agent-config";
+import { providerModelsQueryKey } from "../lib/provider-queries";
 import { useAuth } from "../store/auth";
 
 function configOf(agent: Agent): Record<string, unknown> {
@@ -50,7 +51,7 @@ export function AgentsPage() {
   const connections = (providers.data?.connections ?? []).filter((c) => c.status === "active");
   const selectedConnection = connections.find((c) => c.id === connectionId);
   const models = useQuery({
-    queryKey: ["provider-models", orgId, selectedConnection?.id],
+    queryKey: providerModelsQueryKey(orgId, selectedConnection?.id),
     queryFn: () =>
       api<{ models: ProviderModel[] }>(
         `/v1/organizations/${orgId}/providers/${selectedConnection?.id}/models`,

@@ -4,6 +4,7 @@ import { useParams } from "react-router-dom";
 import { api } from "../api/client";
 import type { ProviderConnection } from "../api/types";
 import { Badge, Button, Empty, Field, Input, Panel, Select } from "../components/ui";
+import { invalidateDiscoveredModels } from "../lib/provider-queries";
 import { useAuth } from "../store/auth";
 
 export function ProvidersPage() {
@@ -57,8 +58,8 @@ export function ProvidersPage() {
         method: "POST",
         token,
       }),
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["providers", orgId] });
+    onSuccess: async (_data, providerId) => {
+      await invalidateDiscoveredModels(qc, orgId, providerId);
     },
   });
 

@@ -1,6 +1,7 @@
 import { CheckCircle, Clock, WarningCircle } from "@phosphor-icons/react";
 import { Link } from "react-router-dom";
 import type { Job, JobStatus, TaskRouteResult, Worker } from "../../api/types";
+import { resolveRoutingTraceState } from "../../lib/route-preview";
 import {
   COMPLEXITY_LABELS,
   CopyModelId,
@@ -64,65 +65,77 @@ export function RoutingTrace({
 
   const onlineWorkers = (workers ?? []).filter((w) => w.status === "online");
   const queuedJobs = (jobs ?? []).filter((j) => j.status === "queued").length;
-  const trimmedLength = taskText.trim().length;
 
-  const taskContent = route ? (
-    <>
-      <p className="text-xs font-medium text-text">
-        {TASK_KIND_LABELS[route.taskKind] ?? route.taskKind}
-      </p>
-      <p className="mt-1 text-xs text-text2">
-        {COMPLEXITY_LABELS[route.analysis.complexity] ?? route.analysis.complexity} ·{" "}
-        {route.analysis.requiresTools ? "Tools required" : "No tools required"}
-      </p>
-      <p className="mt-0.5 text-xs text-text2 tabular-nums">
-        ~{formatCount(route.analysis.estimatedContextTokens)} context tokens
-      </p>
-    </>
-  ) : error ? (
-    <div className="space-y-1.5">
-      <p className="flex items-start gap-1 text-xs text-bad-ink">
-        <WarningCircle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-        <span>Route preview unavailable</span>
-      </p>
-      {onRetry && (
-        <button
-          type="button"
-          onClick={onRetry}
-          className="min-h-7 rounded-sm border border-control-border bg-surface px-2 text-xs font-medium text-text hover:bg-surface2"
-        >
-          Retry preview
-        </button>
-      )}
-    </div>
-  ) : loading ? (
-    <p className="text-xs text-text2">Checking task requirements…</p>
-  ) : trimmedLength > 0 && trimmedLength < 3 ? (
-    <p className="text-xs text-text2">Keep typing — preview starts at 3 characters.</p>
-  ) : (
-    <p className="text-xs text-text2">
-      {route ? "Previewing…" : "Enter a task to preview kind, complexity, and context size."}
-    </p>
-  );
+  const view = resolveRoutingTraceState({ route, loading, error, taskText });
+  const shownRoute = view.status === "ready" ? view.route : undefined;
 
-  const agentContent = route ? (
-    route.agent ? (
+  let taskContent: React.ReactNode;
+  if (view.status === "error") {
+    taskContent = (
+      <div className="space-y-1.5">
+        <p className="flex items-start gap-1 text-xs text-bad-ink">
+          <WarningCircle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span>Route preview unavailable</span>
+        </p>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="min-h-7 rounded-sm border border-control-border bg-surface px-2 text-xs font-medium text-text hover:bg-surface2"
+          >
+            Retry preview
+          </button>
+        )}
+      </div>
+    );
+  } else if (view.status === "loading") {
+    taskContent = <p className="text-xs text-text2">Checking task requirements…</p>;
+  } else if (view.status === "too-short") {
+    taskContent = (
+      <p className="text-xs text-text2">Keep typing — preview starts at 3 characters.</p>
+    );
+  } else if (view.status === "empty") {
+    taskContent = (
+      <p className="text-xs text-text2">
+        Enter a task to preview kind, complexity, and context size.
+      </p>
+    );
+  } else {
+    const ready = view.route;
+    taskContent = (
+      <>
+        <p className="text-xs font-medium text-text">
+          {TASK_KIND_LABELS[ready.taskKind] ?? ready.taskKind}
+        </p>
+        <p className="mt-1 text-xs text-text2">
+          {COMPLEXITY_LABELS[ready.analysis.complexity] ?? ready.analysis.complexity} ·{" "}
+          {ready.analysis.requiresTools ? "Tools required" : "No tools required"}
+        </p>
+        <p className="mt-0.5 text-xs text-text2 tabular-nums">
+          ~{formatCount(ready.analysis.estimatedContextTokens)} context tokens
+        </p>
+      </>
+    );
+  }
+
+  const agentContent = shownRoute ? (
+    shownRoute.agent ? (
       <>
         <Link
-          to={`/orgs/${orgId}/agents/${route.agent.id}`}
+          to={`/orgs/${orgId}/agents/${shownRoute.agent.id}`}
           dir="auto"
           className="block break-words text-xs font-medium text-text underline decoration-control-border underline-offset-2 hover:text-accent-ink hover:decoration-accent-ink"
         >
-          {route.agent.name}
+          {shownRoute.agent.name}
         </Link>
-        {route.agent.status !== "active" ? (
+        {shownRoute.agent.status !== "active" ? (
           <p className="mt-1 flex items-center gap-1 text-xs font-medium text-warn-ink">
             <WarningCircle size={14} className="shrink-0" aria-hidden="true" />
-            {route.agent.status === "paused" ? "Agent is paused" : "Agent is archived"}
+            {shownRoute.agent.status === "paused" ? "Agent is paused" : "Agent is archived"}
           </p>
         ) : (
           <p className="mt-1 text-xs text-text2">
-            {route.mode === "automatic" ? "Automatic selection" : "Manual selection"}
+            {shownRoute.mode === "automatic" ? "Automatic selection" : "Manual selection"}
           </p>
         )}
       </>
@@ -133,7 +146,7 @@ export function RoutingTrace({
           <span>No matching agent</span>
         </p>
         <p className="mt-1 break-words text-xs text-text2">
-          {route.warnings[0] ?? "Activate an agent for this kind of task before running."}
+          {shownRoute.warnings[0] ?? "Activate an agent for this kind of task before running."}
         </p>
       </>
     )
@@ -141,25 +154,27 @@ export function RoutingTrace({
     <p className="text-xs text-text2">Matched by task kind and capability needs.</p>
   );
 
-  const modelContent = route ? (
-    route.primary ? (
+  const modelContent = shownRoute ? (
+    shownRoute.primary ? (
       <>
-        <p className="text-xs font-medium text-text">{providerLabel(route.primary.provider)}</p>
+        <p className="text-xs font-medium text-text">
+          {providerLabel(shownRoute.primary.provider)}
+        </p>
         <div className="mt-0.5">
-          <CopyModelId model={route.primary.model} max={24} />
+          <CopyModelId model={shownRoute.primary.model} max={24} />
         </div>
         <p dir="auto" className="mt-1 break-words text-xs text-text2">
-          {route.primary.reason || route.reason}
+          {shownRoute.primary.reason || shownRoute.reason}
         </p>
-        {route.fallbacks.length > 0 && (
+        {shownRoute.fallbacks.length > 0 && (
           <p className="mt-1 text-xs text-text2 tabular-nums">
-            {plural(route.fallbacks.length, "fallback")} if primary fails
+            {plural(shownRoute.fallbacks.length, "fallback")} if primary fails
           </p>
         )}
-        {route.warnings.length > 0 && (
+        {shownRoute.warnings.length > 0 && (
           <p dir="auto" className="mt-1 flex items-start gap-1 break-words text-xs text-warn-ink">
             <WarningCircle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-            <span>{route.warnings[0]}</span>
+            <span>{shownRoute.warnings[0]}</span>
           </p>
         )}
       </>
@@ -170,7 +185,7 @@ export function RoutingTrace({
           <span>No compatible model route</span>
         </p>
         <p dir="auto" className="mt-1 break-words text-xs text-text2">
-          {route.reason || route.warnings[0] || "Check provider keys and model settings."}
+          {shownRoute.reason || shownRoute.warnings[0] || "Check provider keys and model settings."}
         </p>
       </>
     )

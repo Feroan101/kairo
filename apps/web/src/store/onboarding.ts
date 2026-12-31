@@ -122,7 +122,12 @@ export const useOnboarding = create<OnboardingState>((set, get) => {
       update({ tourStep: step });
     },
     finishTour: () => {
-      update({ tourStep: null, exploreDone: true });
+      const s = get();
+      update({
+        tourStep: null,
+        exploreDone: true,
+        skipped: s.skipped.filter((step) => step !== "explore"),
+      });
     },
     resetOnboarding: () => {
       update({ ...initialDefaults });

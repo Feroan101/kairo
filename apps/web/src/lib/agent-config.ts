@@ -1,3 +1,5 @@
+import type { Agent, ProviderConnection } from "../api/types";
+
 export const TOOL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 export const PERMISSION_NAME_PATTERN = /^[a-z][a-z0-9_.:-]{0,127}$/;
 export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
@@ -25,6 +27,91 @@ export const KNOWN_TOOL_CATALOG: KnownToolDefinition[] = [
     permissions: ["command.execute"],
   },
 ];
+
+export interface ManualSelection {
+  enabled: boolean;
+  agentId: string;
+  provider: string;
+  model: string;
+  providerConnectionId: string;
+}
+
+export interface ManualSelectionOverrides {
+  provider?: string | null;
+  model?: string | null;
+  providerConnectionId?: string | null;
+}
+
+function asConfigString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+export function hydrateAgentSelection(
+  agent: Agent | undefined,
+  connections: readonly ProviderConnection[],
+  overrides: ManualSelectionOverrides = {},
+): ManualSelection {
+  const config = agent?.configuration ?? {};
+  const overrideProvider =
+    overrides.provider !== undefined ? (overrides.provider ?? "") : undefined;
+  const overrideModel = overrides.model !== undefined ? (overrides.model ?? "") : undefined;
+  const overrideConnectionId =
+    overrides.providerConnectionId !== undefined
+      ? (overrides.providerConnectionId ?? "")
+      : undefined;
+
+  const desiredConnectionId = overrideConnectionId || asConfigString(config.providerConnectionId);
+  const desiredProvider = overrideProvider ?? asConfigString(config.modelProvider);
+
+  const matchedConnection =
+    (desiredConnectionId
+      ? connections.find((p) => p.status === "active" && p.id === desiredConnectionId)
+      : undefined) ??
+    (desiredProvider
+      ? connections.find((p) => p.status === "active" && p.type === desiredProvider)
+      : undefined);
+
+  return {
+    enabled: true,
+    agentId: agent?.id ?? "",
+    provider: matchedConnection?.type ?? desiredProvider,
+    model: overrideModel ?? asConfigString(config.model),
+    providerConnectionId: matchedConnection?.id ?? "",
+  };
+}
+
+export interface AgentParamHydrationInput {
+  agentParam: string | null;
+  lastAppliedParam: string | null;
+  agentsPending: boolean;
+  providersPending: boolean;
+  agentList: readonly Agent[];
+  connectionList: readonly ProviderConnection[];
+}
+
+export type AgentParamHydrationResult =
+  | { apply: false; nextAppliedParam: string | null }
+  | { apply: true; nextAppliedParam: string; selection: ManualSelection };
+
+export function resolveAgentParamHydration(
+  input: AgentParamHydrationInput,
+): AgentParamHydrationResult {
+  const { agentParam, lastAppliedParam } = input;
+  if (!agentParam) return { apply: false, nextAppliedParam: null };
+  if (lastAppliedParam === agentParam) {
+    return { apply: false, nextAppliedParam: lastAppliedParam };
+  }
+  if (input.agentsPending || input.providersPending) {
+    return { apply: false, nextAppliedParam: lastAppliedParam };
+  }
+  const agent = input.agentList.find((a) => a.id === agentParam);
+  if (!agent) return { apply: false, nextAppliedParam: agentParam };
+  return {
+    apply: true,
+    nextAppliedParam: agentParam,
+    selection: hydrateAgentSelection(agent, input.connectionList),
+  };
+}
 
 export function readToolPermissions(configuration: Record<string, unknown>): ToolPermissionEntry[] {
   const raw = configuration.tools;

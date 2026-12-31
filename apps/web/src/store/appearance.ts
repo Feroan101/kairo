@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { create } from "zustand";
+import { useOnboarding } from "./onboarding";
+
+function markAppearanceTouched() {
+  useOnboarding.getState().setAppearanceTouched(true);
+}
 
 export type Theme = "obsidian" | "marble";
 export type AccentKey =
@@ -120,6 +125,7 @@ export const useAppearance = create<AppearanceState>((set, get) => {
       persist(theme, accent);
       set({ theme, previewTheme: null });
       syncDom();
+      markAppearanceTouched();
     },
     toggleTheme: () => {
       const { theme, accent } = get();
@@ -127,6 +133,7 @@ export const useAppearance = create<AppearanceState>((set, get) => {
       persist(next, accent);
       set({ theme: next, previewTheme: null });
       syncDom();
+      markAppearanceTouched();
     },
     preview: (patch) => {
       set({
@@ -134,6 +141,7 @@ export const useAppearance = create<AppearanceState>((set, get) => {
         previewAccent: patch.accent === undefined ? get().previewAccent : patch.accent,
       });
       syncDom();
+      markAppearanceTouched();
     },
     applyPreview: () => {
       const s = get();
@@ -142,6 +150,7 @@ export const useAppearance = create<AppearanceState>((set, get) => {
       persist(theme, accent);
       set({ theme, accent, previewTheme: null, previewAccent: null });
       syncDom();
+      markAppearanceTouched();
     },
     applyAccent: (explicit) => {
       const s = get();
@@ -149,6 +158,7 @@ export const useAppearance = create<AppearanceState>((set, get) => {
       persist(s.theme, accent);
       set({ accent, previewAccent: null });
       syncDom();
+      markAppearanceTouched();
     },
     discardPreview: () => {
       set({ previewTheme: null, previewAccent: null });
@@ -159,6 +169,7 @@ export const useAppearance = create<AppearanceState>((set, get) => {
       persist(theme, DEFAULT_ACCENT);
       set({ accent: DEFAULT_ACCENT, previewAccent: null });
       syncDom();
+      markAppearanceTouched();
     },
   };
 });

@@ -18,6 +18,7 @@ import {
   readToolPermissions,
   type ToolPermissionEntry,
 } from "../lib/agent-config";
+import { providerModelsQueryKey } from "../lib/provider-queries";
 import { useAuth } from "../store/auth";
 
 function asString(value: unknown, fallback = ""): string {
@@ -61,7 +62,7 @@ export function AgentDetailPage() {
   );
   const selectedConnection = activeConnections.find((c) => c.id === editConnectionId);
   const connectionModels = useQuery({
-    queryKey: ["provider-models", orgId, selectedConnection?.id],
+    queryKey: providerModelsQueryKey(orgId, selectedConnection?.id),
     queryFn: () =>
       api<{ models: ProviderModel[] }>(
         `/v1/organizations/${orgId}/providers/${selectedConnection?.id}/models`,

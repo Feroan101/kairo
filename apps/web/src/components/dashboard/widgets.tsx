@@ -30,6 +30,8 @@ import type {
   TaskRouteResult,
   Worker,
 } from "../../api/types";
+import { providerModelsQueryKey } from "../../lib/provider-queries";
+import { buildDispatchTraceProps, isDispatchPreviewEligible } from "../../lib/route-preview";
 import { ExecutionStatusIcon, statusLabel } from "../../pages/ExecutionsPage";
 import { useAuth } from "../../store/auth";
 import { type Draft, useDrafts } from "../../store/drafts";
@@ -144,8 +146,12 @@ export function DispatchWidget({ orgId }: WidgetProps) {
     [debouncedTask, agentOverride],
   );
 
-  const previewEnabled =
-    Boolean(token && orgId && debouncedTask.length >= 3) && override !== "loading";
+  const previewEnabled = isDispatchPreviewEligible({
+    token,
+    orgId,
+    debouncedTask,
+    override,
+  });
 
   const routeQuery = useQuery({
     queryKey: ["task-route", orgId, previewBody],
@@ -305,17 +311,13 @@ export function DispatchWidget({ orgId }: WidgetProps) {
   const trace = (
     <RoutingTrace
       orgId={orgId}
-      route={override === "empty" ? undefined : routeQuery.data}
-      loading={override === "loading" || (routeQuery.isPending && previewEnabled)}
-      error={
-        override === "error"
-          ? "Preview unavailable"
-          : routeQuery.isError && previewEnabled
-            ? "Preview failed"
-            : null
-      }
-      onRetry={() => void routeQuery.refetch()}
-      taskText={task}
+      {...buildDispatchTraceProps({
+        previewEnabled,
+        query: routeQuery,
+        override,
+        task,
+        onRetry: () => void routeQuery.refetch(),
+      })}
       workers={override === "empty" || override === "error" ? [] : workersQuery.data?.workers}
       jobs={override === "empty" || override === "error" ? [] : jobsQuery.data?.jobs}
     />
@@ -1275,7 +1277,7 @@ export function ModelsWidget({ orgId }: WidgetProps) {
 
   const modelQueries = useQueries({
     queries: connections.map((c) => ({
-      queryKey: ["provider-models", orgId, c.id],
+      queryKey: providerModelsQueryKey(orgId, c.id),
       queryFn: () =>
         api<{ models: ProviderModel[] }>(`/v1/organizations/${orgId}/providers/${c.id}/models`, {
           token,

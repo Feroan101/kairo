@@ -27,7 +27,7 @@ import { Link, NavLink, useLocation, useNavigate, useParams } from "react-router
 import { api } from "../api/client";
 import { isDemoMode, markDemoSignedOut } from "../api/demo";
 import type { Execution, Organization, ProviderConnection } from "../api/types";
-import { summarizeOnboarding } from "../lib/onboarding";
+import { buildOnboardingFacts, summarizeOnboarding } from "../lib/onboarding";
 import { useAppearance } from "../store/appearance";
 import { useAuth } from "../store/auth";
 import { useOnboarding } from "../store/onboarding";
@@ -36,6 +36,7 @@ import { usePreferences } from "../store/preferences";
 import { AccentPickerPanel } from "./AccentControls";
 import { BrandMark } from "./BrandMark";
 import { CommandPalette } from "./CommandPalette";
+import { OnboardingTour } from "./OnboardingTour";
 
 interface NavItem {
   to: string;
@@ -337,14 +338,10 @@ export function Shell({ children }: PropsWithChildren) {
   const onboardingState = useOnboarding();
   const executions = executionsQuery.data?.executions ?? [];
   const connections = providersQuery.data?.connections ?? [];
-  const onboardingSummary = summarizeOnboarding(onboardingState, {
-    hasAnyExecution: executions.length > 0,
-    hasCompletedExecution: executions.some((e) => e.status === "completed"),
-    hasReadyProvider: connections.some(
-      (c) => c.status === "active" && (c.hasCredential || c.type === "ollama"),
-    ),
-    isDemo: isDemoMode(),
-  });
+  const onboardingSummary = summarizeOnboarding(
+    onboardingState,
+    buildOnboardingFacts(executions, connections, isDemoMode()),
+  );
 
   const relPath = location.pathname.startsWith(`/orgs/${orgId}/`)
     ? location.pathname.slice(`/orgs/${orgId}/`.length)
@@ -763,6 +760,7 @@ export function Shell({ children }: PropsWithChildren) {
 
       <nav
         aria-label="Primary"
+        data-tour="primary-nav"
         className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface min-[700px]:hidden"
       >
         <div className="grid grid-cols-5" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
@@ -953,6 +951,7 @@ export function Shell({ children }: PropsWithChildren) {
         orgId={orgId}
         onOpenGuide={openGuide}
       />
+      <OnboardingTour />
     </div>
   );
 }

@@ -15,7 +15,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
 import type {
@@ -26,17 +26,16 @@ import type {
   TaskRouteResult,
 } from "../api/types";
 import { Badge, Button, Field, Input, Panel, Select, TextArea } from "../components/ui";
+import {
+  hydrateAgentSelection,
+  type ManualSelection,
+  resolveAgentParamHydration,
+} from "../lib/agent-config";
+import { providerModelsQueryKey } from "../lib/provider-queries";
 import { useAuth } from "../store/auth";
 import { useDrafts } from "../store/drafts";
 import { usePreferences } from "../store/preferences";
 
-type ManualSelection = {
-  agentId: string;
-  provider: string;
-  model: string;
-  providerConnectionId: string;
-  enabled: boolean;
-};
 type TaskRouteBody = {
   task: string;
   manual?: {
@@ -130,15 +129,21 @@ export function WorkspacePage({ embedded = false }: { embedded?: boolean }) {
   }, [draftId, drafts]);
 
   const agentParam = searchParams.get("agent");
+  const lastAppliedAgentParamRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!agentParam) return;
-    const agent = agentList.find((a) => a.id === agentParam);
-    if (agent) {
-      setManual((m) =>
-        m.enabled && m.agentId === agent.id ? m : { ...m, enabled: true, agentId: agent.id },
-      );
+    const result = resolveAgentParamHydration({
+      agentParam,
+      lastAppliedParam: lastAppliedAgentParamRef.current,
+      agentsPending: agents.isPending,
+      providersPending: providers.isPending,
+      agentList,
+      connectionList,
+    });
+    lastAppliedAgentParamRef.current = result.nextAppliedParam;
+    if (result.apply) {
+      setManual(result.selection);
     }
-  }, [agentParam, agentList]);
+  }, [agentParam, agentList, connectionList, agents.isPending, providers.isPending]);
 
   const routeBody = useMemo<TaskRouteBody>(
     () => ({
@@ -194,7 +199,7 @@ export function WorkspacePage({ embedded = false }: { embedded?: boolean }) {
           : p.type === effectiveProvider),
     ) ?? null;
   const models = useQuery({
-    queryKey: ["provider-models", orgId, selectedConnection?.id],
+    queryKey: providerModelsQueryKey(orgId, selectedConnection?.id),
     queryFn: () =>
       api<{ models: ProviderModel[] }>(
         `/v1/organizations/${orgId}/providers/${selectedConnection?.id}/models`,
@@ -453,13 +458,13 @@ export function WorkspacePage({ embedded = false }: { embedded?: boolean }) {
                 type="button"
                 key={candidate.agentId}
                 onClick={() => {
-                  setManual({
-                    enabled: true,
-                    agentId: candidate.agentId,
-                    provider: candidate.provider ?? "",
-                    model: candidate.model ?? "",
-                    providerConnectionId: "",
-                  });
+                  setManual(
+                    hydrateAgentSelection(
+                      agentList.find((a) => a.id === candidate.agentId),
+                      connectionList,
+                      { provider: candidate.provider, model: candidate.model },
+                    ),
+                  );
                   setShowChange(true);
                 }}
                 className="bg-panel p-4 text-left hover:bg-panel2/70"
@@ -575,13 +580,13 @@ export function WorkspacePage({ embedded = false }: { embedded?: boolean }) {
                         type="button"
                         key={candidate.agentId}
                         onClick={() =>
-                          setManual({
-                            enabled: true,
-                            agentId: candidate.agentId,
-                            provider: candidate.provider ?? "",
-                            model: candidate.model ?? "",
-                            providerConnectionId: "",
-                          })
+                          setManual(
+                            hydrateAgentSelection(
+                              agentList.find((a) => a.id === candidate.agentId),
+                              connectionList,
+                              { provider: candidate.provider, model: candidate.model },
+                            ),
+                          )
                         }
                         className="flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-bg/30 p-3 text-left hover:bg-panel2/60"
                       >
@@ -605,24 +610,7 @@ export function WorkspacePage({ embedded = false }: { embedded?: boolean }) {
                       onChange={(e) => {
                         const id = e.target.value;
                         const agent = agentList.find((a) => a.id === id);
-                        const config = configOf(agent);
-                        const agentConnId = asString(config.providerConnectionId);
-                        const matchedConnection =
-                          connectionList.find(
-                            (p) => p.status === "active" && p.id === agentConnId,
-                          ) ??
-                          connectionList.find(
-                            (p) =>
-                              p.status === "active" && p.type === asString(config.modelProvider),
-                          );
-                        setManual((m) => ({
-                          ...m,
-                          enabled: true,
-                          agentId: id,
-                          provider: matchedConnection?.type ?? asString(config.modelProvider),
-                          model: asString(config.model),
-                          providerConnectionId: matchedConnection?.id ?? "",
-                        }));
+                        setManual(hydrateAgentSelection(agent, connectionList));
                       }}
                     >
                       <option value="">Select agent...</option>
